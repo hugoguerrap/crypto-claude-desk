@@ -127,10 +127,20 @@ def safe_get_price_data(exchange, symbol):
     except Exception as e:
         return {'error': str(e)}
 
+# Exchanges that reject other order book sizes
+ORDERBOOK_SIZES = {'kucoin': (20, 100), 'bitfinex': (25, 100)}
+
+def fetch_orderbook(exchange, symbol, limit):
+    """Fetch up to ``limit`` levels a side, using a size the exchange accepts."""
+    sizes = ORDERBOOK_SIZES.get(exchange.id)
+    request = next((s for s in sizes if s >= limit), sizes[-1]) if sizes else limit
+    orderbook = exchange.fetch_order_book(symbol, request)
+    return {**orderbook, 'bids': orderbook['bids'][:limit], 'asks': orderbook['asks'][:limit]}
+
 def safe_get_orderbook(exchange, symbol, limit=20):
     """Safely get orderbook data with error handling"""
     try:
-        orderbook = exchange.fetch_order_book(symbol, limit)
+        orderbook = fetch_orderbook(exchange, symbol, limit)
         return {
             'bids': orderbook.get('bids', [])[:limit],
             'asks': orderbook.get('asks', [])[:limit],
@@ -602,7 +612,7 @@ def get_exchange_status(random_string: str = "test") -> dict:
 
 @mcp.tool()
 def fetch_ohlcv_data(timeframe: str = "1h", exchange: str = "binance", symbol: str = "BTC/USDT", 
-                     since_hours_ago: int = 24, limit: int = 100) -> dict:
+                     since_hours_ago: Optional[int] = None, limit: int = 100) -> dict:
     """
     Fetch OHLCV (candlestick) data for technical analysis.
     
@@ -610,8 +620,8 @@ def fetch_ohlcv_data(timeframe: str = "1h", exchange: str = "binance", symbol: s
         timeframe: Timeframe for candles (1m, 5m, 15m, 1h, 4h, 1d, etc.)
         exchange: Exchange name
         symbol: Trading pair symbol
-        since_hours_ago: Hours back from now to start fetching
-        limit: Maximum number of candles to fetch
+        since_hours_ago: Drop candles older than this many hours (default: no cutoff)
+        limit: Maximum number of candles; the most recent ones are returned
     
     Returns:
         OHLCV data with summary statistics
@@ -631,11 +641,13 @@ def fetch_ohlcv_data(timeframe: str = "1h", exchange: str = "binance", symbol: s
     try:
         exchange_obj = EXCHANGES[exchange]
         
-        # Calculate since timestamp
-        since_timestamp = int((datetime.now() - timedelta(hours=since_hours_ago)).timestamp() * 1000)
-        
-        # Fetch OHLCV data
-        ohlcv = exchange_obj.fetch_ohlcv(symbol, timeframe, since_timestamp, limit)
+        # Fetch the newest candles, then apply the cutoff. Passing a start time
+        # to the exchange returns the oldest candles when the window holds more
+        # than ``limit``, which made an old close look like the current price.
+        ohlcv = exchange_obj.fetch_ohlcv(symbol, timeframe, None, limit)
+        if since_hours_ago is not None:
+            cutoff = (datetime.now() - timedelta(hours=since_hours_ago)).timestamp() * 1000
+            ohlcv = [candle for candle in ohlcv if candle[0] >= cutoff]
         
         if not ohlcv:
             return {
@@ -1265,7 +1277,7 @@ def get_cross_exchange_liquidity(symbol: str = "BTC/USDT", exchanges: List[str] 
             ticker = exchange_obj.fetch_ticker(symbol)
             
             # Get orderbook for liquidity
-            orderbook = exchange_obj.fetch_order_book(symbol, 10)
+            orderbook = fetch_orderbook(exchange_obj, symbol, 10)
             
             if ticker and orderbook:
                 # Calculate liquidity metrics
@@ -1374,7 +1386,7 @@ def get_market_depth_analysis(exchange: str = "binance", symbol: str = "BTC/USDT
     
     try:
         exchange_obj = EXCHANGES[exchange]
-        orderbook = exchange_obj.fetch_order_book(symbol, depth_levels)
+        orderbook = fetch_orderbook(exchange_obj, symbol, depth_levels)
         
         bids = orderbook.get('bids', [])
         asks = orderbook.get('asks', [])

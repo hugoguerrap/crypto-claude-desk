@@ -51,6 +51,9 @@ FUNDING_NEUTRAL_MIN = -5
 FUNDING_NEUTRAL_MAX = 15
 FUNDING_EXTREME_THRESHOLD = 50       # |annual rate| > 50% = extreme
 
+# Typical lowest-tier rate; larger positions have a higher one
+MAINTENANCE_MARGIN_RATE = 0.005
+
 DEFAULT_FUNDING_INTERVAL_HOURS = 8    # Used when the exchange does not say
 
 # Long/short ratio thresholds
@@ -317,10 +320,15 @@ def _get_open_interest(
         # ccxt: openInterestAmount counts contracts, openInterestValue is USD
         # and often missing. Contract size varies (OKX BTC = 0.01 BTC).
         contracts = oi['openInterestAmount']
+        oi_usd = oi.get('openInterestValue')
+        # Bybit's main figure counts both sides of each trade. Use its
+        # single-counted one so exchanges are comparable.
+        single = (oi.get('info') or {}).get('singleOpenInterest')
+        if single:
+            contracts, oi_usd = float(single), None
         contract_size = float(ex.market(formatted_symbol).get('contractSize') or 1)
         base_currency = formatted_symbol.split('/')[0]
         oi_base = contracts * contract_size
-        oi_usd = oi.get('openInterestValue')
         if oi_usd is None and current_price:
             oi_usd = oi_base * current_price
         usd_text = f" (about ${oi_usd:,.0f})" if oi_usd is not None else ""
@@ -596,12 +604,13 @@ def _calculate_liquidation_levels(
         }
 
         for lev in leverages:
-            # LONG liquidation: price * (1 - 1/leverage - fees)
-            long_liq = current_price * (1 - (1/lev) - 0.005)
+            # Maintenance margin brings liquidation closer to the entry price.
+            # LONG liquidation: price * (1 - 1/leverage + maintenance margin)
+            long_liq = current_price * (1 - (1/lev) + MAINTENANCE_MARGIN_RATE)
             liquidation_levels["longs"][f"{lev}x"] = round(long_liq, 2)
 
-            # SHORT liquidation: price * (1 + 1/leverage + fees)
-            short_liq = current_price * (1 + (1/lev) + 0.005)
+            # SHORT liquidation: price * (1 + 1/leverage - maintenance margin)
+            short_liq = current_price * (1 + (1/lev) - MAINTENANCE_MARGIN_RATE)
             liquidation_levels["shorts"][f"{lev}x"] = round(short_liq, 2)
 
         # Critical zones (where most liquidity accumulates)

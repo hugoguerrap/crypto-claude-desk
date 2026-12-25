@@ -1,6 +1,7 @@
 """Regression tests: open interest units, funding labels, market impact."""
 
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -9,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mcp-servers"))
 from helpers import call_tool
 
+import crypto_exchange_ccxt_ultra as exchange
 import crypto_futures_data as futures
 import crypto_market_microstructure as micro
 
@@ -115,3 +117,54 @@ class TestMarketImpact:
         r = self._run(micro.calculate_spread_metrics, [[99.99, 1e4]], [[100.0, 1e4]], 1000)
         assert r["slippage_estimate"]["buy_slippage_percentage"] == 0
         assert r["slippage_estimate"]["sell_slippage_percentage"] == 0
+
+
+class TestSingleCountedOpenInterest:
+    def test_bybit_uses_single_figure(self):
+        ex = _futures(amount=70_000.0)
+        ex.fetch_open_interest.return_value["info"] = {"singleOpenInterest": "35000"}
+        r = _call(futures.get_open_interest, ex, "BTC", "bybit")
+        assert r["open_interest_base"] == 35_000
+        assert r["open_interest_usd"] == 35_000 * 50_000
+
+
+class TestLiquidationLevels:
+    def test_maintenance_margin_brings_liquidation_closer(self):
+        # Bybit's worked example: 70,000 entry, 10x, 0.5% -> 63,350.
+        r = _call(futures.calculate_liquidation_levels, _futures(), "BTC", "binance", 70_000.0)
+        assert r["liquidation_levels"]["longs"]["10x"] == 63_350
+        assert r["liquidation_levels"]["shorts"]["10x"] == 76_650
+
+
+class TestOrderBookSizes:
+    @pytest.mark.parametrize("name,limit,requested", [
+        ("kucoin", 10, 20), ("kucoin", 50, 100), ("kucoin", 500, 100),
+        ("bitfinex", 10, 25), ("binance", 10, 10),
+    ])
+    def test_request_is_accepted_and_trimmed(self, name, limit, requested):
+        ex = MagicMock(id=name)
+        ex.fetch_order_book.side_effect = lambda s, n: {"bids": [[1, 1]] * n, "asks": [[2, 1]] * n}
+        book = exchange.fetch_orderbook(ex, "BTC/USDT", limit)
+        assert ex.fetch_order_book.call_args.args[1] == requested
+        assert len(book["bids"]) == min(limit, requested)
+
+
+class TestCandles:
+    @staticmethod
+    def _run(**kwargs):
+        now = time.time() * 1000
+        rows = [[now - h * 3_600_000, 1, 1, 1, 100 - h, 1] for h in range(99, -1, -1)]
+        ex = MagicMock()
+        ex.fetch_ohlcv.side_effect = lambda s, tf, since, limit: rows[-limit:]
+        with patch.dict(exchange.EXCHANGES, {"binance": ex}):
+            return call_tool(exchange.fetch_ohlcv_data, "1h", **kwargs)
+
+    def test_default_is_not_limited_to_24h(self):
+        assert self._run()["summary"]["total_candles"] == 100
+
+    def test_cutoff_and_newest_candles(self):
+        assert self._run(since_hours_ago=10)["summary"]["total_candles"] == 10
+        # The window holds more than the limit: keep the newest.
+        r = self._run(since_hours_ago=90, limit=5)
+        assert r["summary"]["total_candles"] == 5
+        assert r["summary"]["current_price"] == 100

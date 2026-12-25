@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/post-setup.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/post-setup.sh\"",
             "timeout": 10
           }
         ]

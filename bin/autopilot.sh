@@ -47,7 +47,11 @@ TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
 # ---------------------------------------------------------------------------
 # Allowed tools — pre-approve so cron doesn't hang on permission prompts
 # ---------------------------------------------------------------------------
-ALLOWED_TOOLS="Read,Write,Grep,Glob,WebSearch,WebFetch,mcp__crypto-data,mcp__crypto-exchange,mcp__crypto-technical,mcp__crypto-futures,mcp__crypto-advanced-indicators,mcp__crypto-market-microstructure,mcp__crypto-learning-db"
+ALLOWED_TOOLS="Read,Write,Grep,Glob,WebSearch,WebFetch"
+# Plugin MCP tools are named mcp__plugin_<plugin>_<server>
+for server in data exchange technical futures advanced-indicators market-microstructure learning-db polymarket defillama; do
+    ALLOWED_TOOLS="$ALLOWED_TOOLS,mcp__plugin_crypto-trading-desk_crypto-$server"
+done
 
 # ---------------------------------------------------------------------------
 # Plugin discovery — detect if running as local dev (not an installed plugin)
@@ -58,9 +62,9 @@ ALLOWED_TOOLS="Read,Write,Grep,Glob,WebSearch,WebFetch,mcp__crypto-data,mcp__cry
 #
 # Detection: if plugin.json exists, this is a plugin repo (local or installed).
 # We always pass --plugin-dir for safety — it's a no-op if already installed.
-PLUGIN_FLAGS=""
+PLUGIN_FLAGS=()  # An array, so a path with spaces stays one argument
 if [ -f "$PROJECT_DIR/plugin.json" ] || [ -d "$PROJECT_DIR/agents" ]; then
-    PLUGIN_FLAGS="--plugin-dir $PROJECT_DIR"
+    PLUGIN_FLAGS=(--plugin-dir "$PROJECT_DIR")
 fi
 
 # ---------------------------------------------------------------------------
@@ -143,14 +147,13 @@ esac
 # ---------------------------------------------------------------------------
 echo "[$TIMESTAMP] Running: $WORKFLOW ${ARGS:-}" >> "$LOG_FILE"
 
-# shellcheck disable=SC2086
+# "|| EXIT_CODE" keeps set -e from skipping the log lines below on failure.
+EXIT_CODE=0
 claude -p "$PROMPT" \
     --allowedTools "$ALLOWED_TOOLS" \
-    $PLUGIN_FLAGS \
+    ${PLUGIN_FLAGS[@]+"${PLUGIN_FLAGS[@]}"} \
     --output-format text \
-    >> "$LOG_FILE" 2>&1
-
-EXIT_CODE=$?
+    >> "$LOG_FILE" 2>&1 || EXIT_CODE=$?
 
 TIMESTAMP_END="$(date '+%Y-%m-%d %H:%M:%S')"
 echo "[$TIMESTAMP_END] Finished $WORKFLOW (exit: $EXIT_CODE)" >> "$LOG_FILE"

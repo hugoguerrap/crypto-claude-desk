@@ -255,13 +255,15 @@ Add to `~/.claude/settings.json` for the smoothest experience:
 {
   "permissions": {
     "allow": [
-      "mcp__crypto-data",
-      "mcp__crypto-exchange",
-      "mcp__crypto-technical",
-      "mcp__crypto-futures",
-      "mcp__crypto-advanced-indicators",
-      "mcp__crypto-market-microstructure",
-      "mcp__crypto-learning-db",
+      "mcp__plugin_crypto-trading-desk_crypto-data",
+      "mcp__plugin_crypto-trading-desk_crypto-exchange",
+      "mcp__plugin_crypto-trading-desk_crypto-technical",
+      "mcp__plugin_crypto-trading-desk_crypto-futures",
+      "mcp__plugin_crypto-trading-desk_crypto-advanced-indicators",
+      "mcp__plugin_crypto-trading-desk_crypto-market-microstructure",
+      "mcp__plugin_crypto-trading-desk_crypto-learning-db",
+      "mcp__plugin_crypto-trading-desk_crypto-polymarket",
+      "mcp__plugin_crypto-trading-desk_crypto-defillama",
       "WebSearch",
       "WebFetch",
       "Write"

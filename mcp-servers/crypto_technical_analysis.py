@@ -16,6 +16,7 @@ import pandas as pd
 import ccxt
 from fastmcp import FastMCP
 
+from indicators import swing_points, warmup_bars, wilder_rsi
 from validators import validate_symbol, validate_positive_int
 
 # Initialize FastMCP server
@@ -181,21 +182,13 @@ def calculate_rsi(symbol: str = "BTC", period: int = 14, days: int = 100) -> Dic
         RSI values with overbought/oversold signals
     """
     try:
-        df = safe_fetch_ohlcv_data(symbol, days)
+        df = safe_fetch_ohlcv_data(symbol, warmup_bars(period, days))
         if df is None or len(df) < period + 1:
             return {"error": f"Insufficient data for {symbol}. Need at least {period + 1} data points."}
             
         close_prices = df['close'].astype(float)
         
-        # Calculate price changes
-        delta = close_prices.diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        
-        # Calculate RSI
-        rs = gain / loss
-        rsi = 100 - (100 / (1 + rs))
-        
+        rsi = wilder_rsi(close_prices, period)
         current_rsi = float(rsi.iloc[-1])
         
         # Determine signal
@@ -630,27 +623,17 @@ def get_support_resistance(symbol: str = "BTC", days: int = 90) -> Dict[str, Any
         close_prices = df['close'].astype(float)
         current_price = float(close_prices.iloc[-1])
         
-        # Find pivot points
-        def find_pivots(prices, window=5):
-            pivots = []
-            for i in range(window, len(prices) - window):
-                if all(prices.iloc[i] >= prices.iloc[i-window:i+window+1]):
-                    pivots.append((i, float(prices.iloc[i]), 'HIGH'))
-                elif all(prices.iloc[i] <= prices.iloc[i-window:i+window+1]):
-                    pivots.append((i, float(prices.iloc[i]), 'LOW'))
-            return pivots
-        
-        high_pivots = find_pivots(high_prices)
-        low_pivots = find_pivots(low_prices)
+        # Swing highs and lows both mark levels: broken support acts as
+        # resistance and vice versa, so the side is decided by current price.
+        pivot_prices = [float(high_prices.iloc[i]) for i in swing_points(high_prices, "high", 5)]
+        pivot_prices += [float(low_prices.iloc[i]) for i in swing_points(low_prices, "low", 5)]
         
         # Cluster similar price levels
-        def cluster_levels(pivots, tolerance=0.02):
-            if not pivots:
+        def cluster_levels(pivot_prices, tolerance=0.02):
+            if not pivot_prices:
                 return []
                 
             levels = []
-            pivot_prices = [p[1] for p in pivots]
-            
             for price in pivot_prices:
                 # Find similar prices within tolerance
                 similar_prices = [p for p in pivot_prices if abs(p - price) / price < tolerance]
@@ -669,16 +652,21 @@ def get_support_resistance(symbol: str = "BTC", days: int = 90) -> Dict[str, Any
             
             return sorted(levels, key=lambda x: x['strength'], reverse=True)
         
-        resistance_levels = cluster_levels(high_pivots)
-        support_levels = cluster_levels(low_pivots)
+        levels = cluster_levels(pivot_prices)
+        resistance_levels = [r for r in levels if r['price'] > current_price]
+        support_levels = [s for s in levels if s['price'] < current_price]
         
-        # Filter levels near current price
-        nearby_resistance = [r for r in resistance_levels if r['price'] > current_price]
-        nearby_support = [s for s in support_levels if s['price'] < current_price]
-        
-        # Get closest levels
-        next_resistance = min(nearby_resistance, key=lambda x: x['price']) if nearby_resistance else None
-        next_support = max(nearby_support, key=lambda x: x['price']) if nearby_support else None
+        # Closest level on each side. Swings touched only once count too, so a
+        # near one is not skipped in favour of a distant cluster.
+        candidates = levels + [
+            {'price': round(p, 2), 'strength': 1, 'touches': 1}
+            for p in pivot_prices
+            if not any(abs(level['price'] - p) / p < 0.02 for level in levels)
+        ]
+        next_resistance = min((c for c in candidates if c['price'] > current_price),
+                              key=lambda x: x['price'], default=None)
+        next_support = max((c for c in candidates if c['price'] < current_price),
+                           key=lambda x: x['price'], default=None)
         
         # Calculate distances
         resistance_distance = ((next_resistance['price'] - current_price) / current_price * 100) if next_resistance else None
@@ -1051,7 +1039,7 @@ def detect_trend_reversals(symbol: str = "BTC", days: int = 60) -> Dict[str, Any
         Trend reversal signals with confidence levels
     """
     try:
-        df = safe_fetch_ohlcv_data(symbol, days)
+        df = safe_fetch_ohlcv_data(symbol, warmup_bars(14, days))
         if df is None or len(df) < 30:
             return {"error": f"Insufficient data for {symbol}. Need at least 30 data points."}
             
@@ -1065,10 +1053,7 @@ def detect_trend_reversals(symbol: str = "BTC", days: int = 60) -> Dict[str, Any
         
         # 1. RSI Divergence
         if len(df) >= 14:
-            delta = close_prices.diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-            rsi = 100 - (100 / (1 + gain / loss))
+            rsi = wilder_rsi(close_prices, 14)
             
             # Check for RSI divergence
             recent_prices = close_prices.tail(10)
@@ -1422,7 +1407,7 @@ def generate_trading_signals(symbol: str = "BTC", strategy: str = "combined", da
         Trading signals with entry/exit recommendations
     """
     try:
-        df = safe_fetch_ohlcv_data(symbol, days)
+        df = safe_fetch_ohlcv_data(symbol, warmup_bars(14, days))
         if df is None or len(df) < 50:
             return {"error": f"Insufficient data for {symbol}. Need at least 50 data points."}
             
@@ -1434,10 +1419,7 @@ def generate_trading_signals(symbol: str = "BTC", strategy: str = "combined", da
         
         # RSI Strategy
         if strategy in ["rsi", "combined"]:
-            delta = close_prices.diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-            rsi = 100 - (100 / (1 + gain / loss))
+            rsi = wilder_rsi(close_prices, 14)
             current_rsi = float(rsi.iloc[-1])
             
             if current_rsi < 30:
@@ -1641,6 +1623,9 @@ def backtest_strategy(symbol: str = "BTC", strategy: str = "rsi_oversold", perio
             
         close_prices = df['close'].astype(float)
         
+        # Each RSI value uses only candles up to its own, so there is no lookahead
+        rsi_series = wilder_rsi(close_prices, 14)
+        
         # Initialize backtest variables
         capital = initial_capital
         position = 0  # 0 = no position, 1 = long
@@ -1654,15 +1639,9 @@ def backtest_strategy(symbol: str = "BTC", strategy: str = "rsi_oversold", perio
             
             # RSI Oversold Strategy
             if strategy == "rsi_oversold":
-                # Calculate RSI for current position
-                delta = close_prices.iloc[i-14:i+1].diff()
-                gain = (delta.where(delta > 0, 0)).mean()
-                loss = (-delta.where(delta < 0, 0)).mean()
+                rsi = rsi_series.iloc[i]
                 
-                if loss != 0:
-                    rs = gain / loss
-                    rsi = 100 - (100 / (1 + rs))
-                    
+                if not np.isnan(rsi):
                     # Buy signal: RSI < 30 and no position
                     if rsi < 30 and position == 0:
                         position = 1

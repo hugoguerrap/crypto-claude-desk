@@ -41,11 +41,38 @@ def _tool_serializer(result) -> str:
 
 mcp = FastMCP("crypto-exchange-ccxt-ultra", tool_serializer=_tool_serializer)
 
+class PatchedBitfinex(ccxt.bitfinex):
+    """Work around two Bitfinex bugs in ccxt (checked up to 4.5.39).
+
+    Ticker: ccxt tells the layouts apart by array length: 10 fields = one pair, 11 =
+    a list row starting with the symbol. Bitfinex now appends an extra field to
+    the one-pair reply, so it was parsed as a list row and every value shifted
+    (bid size as bid, volume as last price). Trim it back to 10.
+    The extra field is not the quote time (it is years old), so it is dropped.
+
+    Candles: ccxt always asks for the oldest first, so without ``since`` it
+    returned candles from 2019. Ask for the newest instead; ccxt still returns
+    them in ascending order.
+    """
+
+    def parse_ticker(self, ticker, market=None):
+        has_symbol = str(ticker[0])[:1] in ('t', 'f') if ticker else False
+        if not has_symbol and 10 < len(ticker) < 16:
+            ticker = ticker[:10]
+        return super().parse_ticker(ticker, market)
+
+    def fetch_ohlcv(self, symbol, timeframe='1m', since=None, limit=None, params=None):
+        params = dict(params or {})
+        if since is None:
+            params.setdefault('sort', -1)
+        return super().fetch_ohlcv(symbol, timeframe, since, limit, params)
+
+
 # Initialize ONLY reliable exchanges (public APIs only)  
 EXCHANGES = {
     'binance': ccxt.binance(),      # ⭐ EXCELLENT: 3,817 markets, 326ms
     'kraken': ccxt.kraken(),        # ⭐ EXCELLENT: 1,156 markets, 341ms  
-    'bitfinex': ccxt.bitfinex(),    # ⭐ GOOD: 376 markets, 275ms
+    'bitfinex': PatchedBitfinex(),  # ⭐ GOOD: 376 markets, 275ms
     'kucoin': ccxt.kucoin(),        # ⭐ GOOD: 1,295 markets, 277ms
     'mexc': ccxt.mexc(),            # ⭐ ACCEPTABLE: 2,994 markets, 833ms
 }

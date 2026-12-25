@@ -396,7 +396,7 @@ def calculate_spread_metrics(
             sell_slippage = None
 
         # Total trading cost (spread + slippage)
-        if buy_slippage and sell_slippage:
+        if buy_slippage is not None and sell_slippage is not None:
             total_cost_percentage = spread_percentage + ((buy_slippage + sell_slippage) / 2)
         else:
             total_cost_percentage = spread_percentage
@@ -418,15 +418,15 @@ def calculate_spread_metrics(
             "mid_price": round(mid_price, 2),
             "spread": {
                 "absolute": round(spread_absolute, 2),
-                "percentage": round(spread_percentage, 4),
-                "basis_points": round(spread_bps, 2)
+                "percentage": round(spread_percentage, 6),
+                "basis_points": round(spread_bps, 4)
             },
             "slippage_estimate": {
                 "order_size_usd": order_size_usd,
-                "buy_slippage_percentage": round(buy_slippage, 4) if buy_slippage else None,
-                "sell_slippage_percentage": round(sell_slippage, 4) if sell_slippage else None,
-                "buy_avg_price": round(buy_avg_price, 2) if buy_avg_price else None,
-                "sell_avg_price": round(sell_avg_price, 2) if sell_avg_price else None
+                "buy_slippage_percentage": round(buy_slippage, 4) if buy_slippage is not None else None,
+                "sell_slippage_percentage": round(sell_slippage, 4) if sell_slippage is not None else None,
+                "buy_avg_price": round(buy_avg_price, 2) if buy_avg_price is not None else None,
+                "sell_avg_price": round(sell_avg_price, 2) if sell_avg_price is not None else None
             },
             "total_trading_cost_percentage": round(total_cost_percentage, 4),
             "liquidity_quality": liquidity_quality,
@@ -813,17 +813,33 @@ def calculate_market_impact(
             price_movement_sell_pct = None
             insufficient_liquidity_sell = True
 
-        # Impact classification
-        if price_impact_buy and price_impact_buy < IMPACT_MINIMAL_PCT:
-            impact_classification = "MINIMAL"
-        elif price_impact_buy and price_impact_buy < IMPACT_LOW_PCT:
-            impact_classification = "LOW"
-        elif price_impact_buy and price_impact_buy < IMPACT_MODERATE_PCT:
-            impact_classification = "MODERATE"
-        elif price_impact_buy and price_impact_buy < IMPACT_HIGH_PCT:
-            impact_classification = "HIGH"
+        # Classify by the worse side. Zero is a real result (the order fills at
+        # the best price), so test for None rather than truthiness.
+        insufficient = insufficient_liquidity_buy or insufficient_liquidity_sell
+        if insufficient:
+            impact_classification = "INSUFFICIENT_LIQUIDITY"
         else:
-            impact_classification = "VERY_HIGH"
+            worst_impact = max(price_impact_buy, price_impact_sell)
+            if worst_impact < IMPACT_MINIMAL_PCT:
+                impact_classification = "MINIMAL"
+            elif worst_impact < IMPACT_LOW_PCT:
+                impact_classification = "LOW"
+            elif worst_impact < IMPACT_MODERATE_PCT:
+                impact_classification = "MODERATE"
+            elif worst_impact < IMPACT_HIGH_PCT:
+                impact_classification = "HIGH"
+            else:
+                impact_classification = "VERY_HIGH"
+
+        if insufficient:
+            recommendation = (
+                f"Order is larger than the visible book ({len(asks)} ask / {len(bids)} bid levels) "
+                "- Impact unknown, split into multiple orders"
+            )
+        elif impact_classification in ("HIGH", "VERY_HIGH"):
+            recommendation = f"Impact {impact_classification} - Consider splitting into multiple orders"
+        else:
+            recommendation = "Acceptable impact for direct execution"
 
         return {
             "success": True,
@@ -832,23 +848,23 @@ def calculate_market_impact(
             "order_size_usd": order_size_usd,
             "mid_price": round(mid_price, 2),
             "buy_order_impact": {
-                "average_execution_price": round(avg_execution_price, 2) if avg_execution_price else None,
-                "price_impact_percentage": round(price_impact_buy, 4) if price_impact_buy else None,
-                "price_movement_usd": round(price_movement_buy, 2) if price_movement_buy else None,
-                "price_movement_percentage": round(price_movement_buy_pct, 4) if price_movement_buy_pct else None,
+                "average_execution_price": round(avg_execution_price, 2) if avg_execution_price is not None else None,
+                "price_impact_percentage": round(price_impact_buy, 4) if price_impact_buy is not None else None,
+                "price_movement_usd": round(price_movement_buy, 2) if price_movement_buy is not None else None,
+                "price_movement_percentage": round(price_movement_buy_pct, 4) if price_movement_buy_pct is not None else None,
                 "levels_consumed": levels_consumed,
                 "insufficient_liquidity": insufficient_liquidity_buy
             },
             "sell_order_impact": {
-                "average_execution_price": round(avg_execution_price_sell, 2) if avg_execution_price_sell else None,
-                "price_impact_percentage": round(price_impact_sell, 4) if price_impact_sell else None,
-                "price_movement_usd": round(price_movement_sell, 2) if price_movement_sell else None,
-                "price_movement_percentage": round(price_movement_sell_pct, 4) if price_movement_sell_pct else None,
+                "average_execution_price": round(avg_execution_price_sell, 2) if avg_execution_price_sell is not None else None,
+                "price_impact_percentage": round(price_impact_sell, 4) if price_impact_sell is not None else None,
+                "price_movement_usd": round(price_movement_sell, 2) if price_movement_sell is not None else None,
+                "price_movement_percentage": round(price_movement_sell_pct, 4) if price_movement_sell_pct is not None else None,
                 "levels_consumed": levels_consumed_sell,
                 "insufficient_liquidity": insufficient_liquidity_sell
             },
             "impact_classification": impact_classification,
-            "recommendation": f"Impact {impact_classification} - Consider splitting into multiple orders" if impact_classification in ["HIGH", "VERY_HIGH"] else "Acceptable impact for direct execution"
+            "recommendation": recommendation
         }
 
     except Exception as e:

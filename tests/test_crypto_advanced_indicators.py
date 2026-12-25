@@ -228,7 +228,7 @@ class TestDetectDivergences:
             from crypto_advanced_indicators import detect_divergences
             result = call_tool(detect_divergences, "BTC")
         for div in result.get("divergences", []):
-            assert div["type"] in ("BULLISH_DIVERGENCE", "BEARISH_DIVERGENCE", "BULLISH", "BEARISH")
+            assert div["type"] in ("BULLISH_DIVERGENCE", "BEARISH_DIVERGENCE", "NO_DIVERGENCE")
 
 
 # ---------------------------------------------------------------------------

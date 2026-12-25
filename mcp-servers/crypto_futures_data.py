@@ -23,7 +23,7 @@ Supported Exchanges (no API keys):
 import ccxt
 from fastmcp import FastMCP
 from typing import Dict, List, Any, Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import functools
 import statistics
 import logging
@@ -45,8 +45,13 @@ RELIABLE_FUTURES_EXCHANGES = {
 }
 
 # Funding rate thresholds (annualized %)
-FUNDING_NEUTRAL_THRESHOLD = 5        # |annual rate| < 5% = neutral
+# The usual baseline is +0.01% per 8h = +10.95% a year, so it must sit inside
+# the neutral band; that is why the band is not centred on zero.
+FUNDING_NEUTRAL_MIN = -5
+FUNDING_NEUTRAL_MAX = 15
 FUNDING_EXTREME_THRESHOLD = 50       # |annual rate| > 50% = extreme
+
+DEFAULT_FUNDING_INTERVAL_HOURS = 8    # Used when the exchange does not say
 
 # Long/short ratio thresholds
 LS_EXTREMELY_BULLISH = 2.0           # Ratio > 2 = extremely bullish
@@ -99,6 +104,27 @@ def _format_symbol(symbol: str) -> str:
     return f"{symbol}/USDT:USDT"
 
 
+def _annualize(rate: float, interval_hours: float) -> float:
+    """Annual funding in %, given the rate paid every ``interval_hours``."""
+    return rate * (24 / interval_hours) * 365 * 100
+
+
+def _funding_interval_hours(ex, symbol: str, funding_rate: Dict[str, Any]) -> Optional[float]:
+    """Hours between fundings, or None if the exchange does not report it.
+
+    Most pairs pay every 8h, but many altcoins pay every 4h or 1h.
+    """
+    interval = funding_rate.get('interval')
+    if not interval:
+        try:
+            interval = ex.fetch_funding_interval(symbol).get('interval')
+        except Exception as e:
+            logger.warning("Funding interval unavailable for %s: %s", symbol, e)
+    if isinstance(interval, str) and interval.endswith('h') and interval[:-1].isdigit():
+        return int(interval[:-1]) or None
+    return None
+
+
 def _get_funding_rate(
     symbol: str = "BTC",
     exchange: str = "binance"
@@ -124,16 +150,24 @@ def _get_funding_rate(
 
         # Annualized funding rate
         rate = funding_rate['fundingRate']
-        annual_rate = rate * 3 * 365 * 100  # 3 times per day
+        reported_interval = _funding_interval_hours(ex, formatted_symbol, funding_rate)
+        interval_hours = reported_interval or DEFAULT_FUNDING_INTERVAL_HOURS
+        annual_rate = _annualize(rate, interval_hours)
 
         # Next funding time
-        next_funding = datetime.fromtimestamp(funding_rate['fundingTimestamp'] / 1000)
+        next_funding = datetime.fromtimestamp(funding_rate['fundingTimestamp'] / 1000, timezone.utc)
 
         # Analysis
-        if abs(annual_rate) < FUNDING_NEUTRAL_THRESHOLD:
+        if FUNDING_NEUTRAL_MIN <= annual_rate <= FUNDING_NEUTRAL_MAX:
             bias = "NEUTRAL"
-            interpretation = "Neutral funding rate, balanced market"
-        elif annual_rate > FUNDING_NEUTRAL_THRESHOLD:
+            interpretation = "Funding near the normal baseline, balanced market"
+        elif FUNDING_NEUTRAL_MAX < annual_rate <= FUNDING_EXTREME_THRESHOLD:
+            bias = "BULLISH"
+            interpretation = "Above-baseline funding - Longs paying Shorts"
+        elif -FUNDING_EXTREME_THRESHOLD <= annual_rate < FUNDING_NEUTRAL_MIN:
+            bias = "BEARISH"
+            interpretation = "Negative funding rate - Shorts paying Longs"
+        elif annual_rate > 0:
             bias = "BULLISH_EXTREME"
             interpretation = "Very positive funding rate - Longs paying Shorts - Possible correction"
         else:
@@ -147,8 +181,10 @@ def _get_funding_rate(
             "funding_rate": rate,
             "funding_rate_percentage": rate * 100,
             "annual_rate_percentage": round(annual_rate, 2),
+            "funding_interval_hours": interval_hours,
+            "funding_interval_assumed": reported_interval is None,
             "next_funding_time": next_funding.isoformat(),
-            "time_until_funding": str(next_funding - datetime.now()),
+            "time_until_funding": str(next_funding - datetime.now(timezone.utc)),
             "market_bias": bias,
             "interpretation": interpretation,
             "raw_data": funding_rate
@@ -207,6 +243,12 @@ def _get_funding_rate_history(
         max_rate = max(rates)
         min_rate = min(rates)
 
+        # Use the actual spacing of the payments to annualize
+        times = [h['timestamp'] for h in history]
+        gaps = [(b - a) / 3_600_000 for a, b in zip(times, times[1:]) if b > a]
+        interval_hours = round(statistics.median(gaps)) if gaps else 0
+        interval_hours = interval_hours or DEFAULT_FUNDING_INTERVAL_HOURS
+
         # Trend (last 8 vs first 8 funding rates)
         if len(rates) >= 16:
             recent_avg = statistics.mean(rates[-8:])
@@ -227,7 +269,8 @@ def _get_funding_rate_history(
             "min_rate": min_rate,
             "current_rate": rates[-1],
             "trend": trend,
-            "annual_rate_avg": round(avg_rate * 3 * 365 * 100, 2),
+            "annual_rate_avg": round(_annualize(avg_rate, interval_hours), 2),
+            "funding_interval_hours": interval_hours,
             "history": history[-20:]
         }
 
@@ -250,14 +293,14 @@ def _get_open_interest(
     Get current Open Interest.
 
     Open Interest = Total open contracts (longs + shorts).
-    Indicator of liquidity and trend strength.
+    One reading shows size only; compare readings over time for a trend.
 
     Args:
         symbol: Symbol (BTC, ETH, etc.)
         exchange: Exchange
 
     Returns:
-        Current Open Interest and trend analysis
+        Current Open Interest in contracts, coins and USD
     """
     try:
         symbol = validate_symbol(symbol)
@@ -271,27 +314,29 @@ def _get_open_interest(
         ticker = ex.fetch_ticker(formatted_symbol)
         current_price = ticker['last']
 
-        oi_value = oi['openInterestAmount']
-        oi_contracts = oi['openInterestValue']
-
-        oi_btc_equivalent = oi_value / current_price if current_price else 0
-
-        interpretation = []
-        if oi_btc_equivalent > 100000:
-            interpretation.append("Very high OI - High liquidity and participation")
-        elif oi_btc_equivalent < 50000:
-            interpretation.append("Low OI - Low futures participation")
+        # ccxt: openInterestAmount counts contracts, openInterestValue is USD
+        # and often missing. Contract size varies (OKX BTC = 0.01 BTC).
+        contracts = oi['openInterestAmount']
+        contract_size = float(ex.market(formatted_symbol).get('contractSize') or 1)
+        base_currency = formatted_symbol.split('/')[0]
+        oi_base = contracts * contract_size
+        oi_usd = oi.get('openInterestValue')
+        if oi_usd is None and current_price:
+            oi_usd = oi_base * current_price
+        usd_text = f" (about ${oi_usd:,.0f})" if oi_usd is not None else ""
 
         return {
             "success": True,
             "exchange": exchange,
             "symbol": formatted_symbol,
-            "open_interest_usd": oi_value,
-            "open_interest_contracts": oi_contracts,
-            "open_interest_btc_equivalent": round(oi_btc_equivalent, 2),
+            "open_interest_usd": round(oi_usd, 2) if oi_usd is not None else None,
+            "open_interest_base": round(oi_base, 4),
+            "base_currency": base_currency,
+            "open_interest_contracts": contracts,
+            "contract_size": contract_size,
             "current_price": current_price,
             "timestamp": oi['timestamp'],
-            "interpretation": " | ".join(interpretation) if interpretation else "Normal OI",
+            "interpretation": f"{oi_base:,.0f} {base_currency}{usd_text} open on {exchange}",
             "raw_data": oi
         }
 
@@ -743,12 +788,13 @@ def _compare_funding_rates(
                 "error_type": "NoDataError"
             }
 
-        rates_sorted = sorted(rates, key=lambda x: x['rate'])
+        # Compare annual rates: exchanges may pay at different intervals
+        rates_sorted = sorted(rates, key=lambda x: x['annual_rate'])
 
         lowest = rates_sorted[0]
         highest = rates_sorted[-1]
-        spread = highest['rate'] - lowest['rate']
-        spread_annual = spread * 3 * 365 * 100
+        spread_annual = highest['annual_rate'] - lowest['annual_rate']
+        spread = round(spread_annual / _annualize(1, 8), 8)  # per 8h
 
         arbitrage_opportunity = spread_annual > MIN_ARBITRAGE_SPREAD_ANNUAL
 
@@ -907,7 +953,7 @@ def detect_funding_arbitrage(
         lowest = comparison['lowest_funding']
         highest = comparison['highest_funding']
 
-        # Estimated profit (assuming 8 hours per funding, 3 times per day)
+        # Estimated profit (the spread is per 8h, so 3 times per day)
         profit_per_funding = comparison['spread']
         daily_profit_pct = profit_per_funding * 3 * 100
 

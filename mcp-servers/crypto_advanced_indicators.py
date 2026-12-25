@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 import json
 import logging
 
+from indicators import find_divergence, warmup_bars, wilder_adx, wilder_rsi
 from validators import validate_symbol, validate_positive_int, validate_timeframe
 
 logger = logging.getLogger(__name__)
@@ -59,9 +60,13 @@ MFI_OVERSOLD = 20
 ADX_VERY_STRONG = 50
 ADX_STRONG = 25
 ADX_WEAK = 20
+ADX_MIN_DI_GAP = 2  # +DI and -DI closer than this = no clear direction
 WILLIAMS_OVERBOUGHT = -20
 WILLIAMS_OVERSOLD = -80
 VWAP_EXTREME_STD = 2  # Standard deviations for extreme zones
+DIVERGENCE_LOOKBACK = 50  # Bars searched for swings
+DIVERGENCE_SWING_WINDOW = 3  # Bars needed on each side of a swing
+DIVERGENCE_MAX_AGE = 10  # Older swings are stale, not a current signal
 
 
 def _fetch_ohlcv(symbol: str, timeframe: str = "1h", limit: int = 100):
@@ -214,8 +219,8 @@ def calculate_mfi(
         # Calculate MFI
         mfi_values = []
         for i in range(period, len(df)):
-            pos_sum = df['positive_flow'].iloc[i-period:i].sum()
-            neg_sum = df['negative_flow'].iloc[i-period:i].sum()
+            pos_sum = df['positive_flow'].iloc[i-period+1:i+1].sum()
+            neg_sum = df['negative_flow'].iloc[i-period+1:i+1].sum()
 
             if neg_sum == 0:
                 mfi_val = 100
@@ -289,39 +294,14 @@ def calculate_adx(
         period = validate_positive_int(period, "period", max_value=100)
         periods = validate_positive_int(periods, "periods", max_value=500)
 
-        df = _fetch_ohlcv(symbol, timeframe, periods)
+        df = _fetch_ohlcv(symbol, timeframe, warmup_bars(period, periods))
 
-        # True Range
-        df['tr1'] = df['high'] - df['low']
-        df['tr2'] = abs(df['high'] - df['close'].shift())
-        df['tr3'] = abs(df['low'] - df['close'].shift())
-        df['tr'] = df[['tr1', 'tr2', 'tr3']].max(axis=1)
-
-        # +DM and -DM
-        df['up_move'] = df['high'] - df['high'].shift()
-        df['down_move'] = df['low'].shift() - df['low']
-
-        df['plus_dm'] = np.where((df['up_move'] > df['down_move']) & (df['up_move'] > 0), df['up_move'], 0)
-        df['minus_dm'] = np.where((df['down_move'] > df['up_move']) & (df['down_move'] > 0), df['down_move'], 0)
-
-        # Smoothed TR, +DM, -DM
-        df['tr_smooth'] = df['tr'].rolling(window=period).sum()
-        df['plus_dm_smooth'] = df['plus_dm'].rolling(window=period).sum()
-        df['minus_dm_smooth'] = df['minus_dm'].rolling(window=period).sum()
-
-        # +DI and -DI
-        df['plus_di'] = 100 * (df['plus_dm_smooth'] / df['tr_smooth'])
-        df['minus_di'] = 100 * (df['minus_dm_smooth'] / df['tr_smooth'])
-
-        # DX
-        df['dx'] = 100 * abs(df['plus_di'] - df['minus_di']) / (df['plus_di'] + df['minus_di'])
-
-        # ADX (moving average of DX)
-        df['adx'] = df['dx'].rolling(window=period).mean()
-
-        current_adx = df['adx'].iloc[-1]
-        current_plus_di = df['plus_di'].iloc[-1]
-        current_minus_di = df['minus_di'].iloc[-1]
+        adx = wilder_adx(df, period)
+        current_adx = adx['adx'].iloc[-1]
+        current_plus_di = adx['plus_di'].iloc[-1]
+        current_minus_di = adx['minus_di'].iloc[-1]
+        if pd.isna(current_adx):
+            raise ValueError(f"Insufficient data: got {len(df)} candles for ADX period {period}")
 
         # Interpretation
         if current_adx > ADX_VERY_STRONG:
@@ -333,7 +313,12 @@ def calculate_adx(
         else:
             strength = "NO_TREND"
 
-        direction = "BULLISH" if current_plus_di > current_minus_di else "BEARISH"
+        if abs(current_plus_di - current_minus_di) < ADX_MIN_DI_GAP:
+            direction = "NEUTRAL"
+        elif current_plus_di > current_minus_di:
+            direction = "BULLISH"
+        else:
+            direction = "BEARISH"
 
         return {
             "success": True,
@@ -717,10 +702,12 @@ def detect_divergences(
     periods: int = 100
 ) -> Dict[str, Any]:
     """
-    Detect divergences between price and RSI/MACD.
+    Detect regular divergences between price and RSI (Wilder, 14).
 
     Bullish Divergence: Price makes lower low, RSI makes higher low
     Bearish Divergence: Price makes higher high, RSI makes lower high
+
+    Compares the last two confirmed swings; stale or exceeded swings are ignored.
 
     Args:
         symbol: Symbol
@@ -735,46 +722,25 @@ def detect_divergences(
         timeframe = validate_timeframe(timeframe)
         periods = validate_positive_int(periods, "periods", max_value=500)
 
-        df = _fetch_ohlcv(symbol, timeframe, periods)
+        df = _fetch_ohlcv(symbol, timeframe, warmup_bars(14, periods))
 
-        # Calculate RSI
-        delta = df['close'].diff()
-        gain = delta.where(delta > 0, 0).rolling(window=14).mean()
-        loss = -delta.where(delta < 0, 0).rolling(window=14).mean()
-        rs = gain / loss
-        df['rsi'] = 100 - (100 / (1 + rs))
-
-        # Find swing highs/lows (simplified - last 50 periods)
-        recent = df.iloc[-50:]
-
-        price_highs = recent['high'].nlargest(3).index.tolist()
-        price_lows = recent['low'].nsmallest(3).index.tolist()
+        df['rsi'] = wilder_rsi(df['close'], 14)
+        lookback = min(periods, DIVERGENCE_LOOKBACK)
 
         divergences = []
-
-        # Bearish Divergence (price rising, RSI falling)
-        if len(price_highs) >= 2:
-            last_high_idx = price_highs[0]
-            prev_high_idx = price_highs[1]
-
-            if recent.loc[last_high_idx, 'high'] > recent.loc[prev_high_idx, 'high']:
-                if recent.loc[last_high_idx, 'rsi'] < recent.loc[prev_high_idx, 'rsi']:
-                    divergences.append({
-                        "type": "BEARISH_DIVERGENCE",
-                        "interpretation": "Price makes higher high, RSI makes lower high - Possible bearish reversal"
-                    })
-
-        # Bullish Divergence (price falling, RSI rising)
-        if len(price_lows) >= 2:
-            last_low_idx = price_lows[0]
-            prev_low_idx = price_lows[1]
-
-            if recent.loc[last_low_idx, 'low'] < recent.loc[prev_low_idx, 'low']:
-                if recent.loc[last_low_idx, 'rsi'] > recent.loc[prev_low_idx, 'rsi']:
-                    divergences.append({
-                        "type": "BULLISH_DIVERGENCE",
-                        "interpretation": "Price makes lower low, RSI makes higher low - Possible bullish reversal"
-                    })
+        for kind, div_type, interpretation in (
+            ("high", "BEARISH_DIVERGENCE",
+             "Price makes higher high, RSI makes lower high - Possible bearish reversal"),
+            ("low", "BULLISH_DIVERGENCE",
+             "Price makes lower low, RSI makes higher low - Possible bullish reversal"),
+        ):
+            swings = find_divergence(
+                df, df['rsi'], kind, lookback, DIVERGENCE_SWING_WINDOW, DIVERGENCE_MAX_AGE
+            )
+            if swings:
+                divergences.append(
+                    {"type": div_type, "interpretation": interpretation, **swings}
+                )
 
         if not divergences:
             divergences.append({

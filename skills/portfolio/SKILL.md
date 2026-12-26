@@ -14,8 +14,8 @@ Show current portfolio state and performance.
 
    "You are the portfolio-manager agent. Read agents/portfolio-manager.md for your full analysis framework.
    Call get_portfolio_state() from crypto-learning-db MCP to get balances and open trades.
-   Call get_trade_stats() for closed trade summary.
-   For each open trade, verify current price using get_exchange_prices(symbol=...) from crypto-exchange MCP.
+   Call get_trade_stats() for closed trade summary. Call decision_stats() and report shadow results separately.
+   For each open trade, verify the Binance quote for spot BASE/USDT or perpetual BASE/USDT:USDT using get_exchange_prices(symbol=...) from crypto-exchange MCP.
    Present a clear portfolio status report showing:
    - Spot and futures balances (current vs initial $10,000 each)
    - All open trades with current P&L

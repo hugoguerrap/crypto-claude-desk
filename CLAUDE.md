@@ -81,20 +81,22 @@ Launch 3 Tasks in parallel (all `subagent_type: general-purpose`):
 Use for "full analysis", "should I buy", "recommendation", or `/analyze`.
 Spawn 5 subagents via the Task tool in **3 sequential phases** (see `/analyze` skill for detailed prompts):
 
+Use the unique run_id and shared screen_market snapshots from skills/analyze/SKILL.md. Follow agents/portfolio-manager.md Step 6 for each book. Always persist WAIT and REJECT with record_decision. Use replay_monitor for all protective exits.
+
 **Phase 1 - Data Gathering (3 Tasks in parallel):**
-- market-monitor (haiku) → `data/reports/YYYY-MM-DD-{symbol}/market-data.md`
-- technical-analyst (sonnet) → `data/reports/YYYY-MM-DD-{symbol}/technical-analysis.md`
-- news-sentiment (sonnet) → `data/reports/YYYY-MM-DD-{symbol}/news-sentiment.md`
+- market-monitor (haiku) → `data/reports/{run_id}/market-data.md`
+- technical-analyst (sonnet) → `data/reports/{run_id}/technical-analysis.md`
+- news-sentiment (sonnet) → `data/reports/{run_id}/news-sentiment.md`
 
 **Wait for all 3 Task calls to return. Verify files exist on disk.**
 
 **Phase 2 - Risk Assessment (1 Task AFTER Phase 1):**
-- risk-specialist (sonnet) reads Phase 1 files → `data/reports/YYYY-MM-DD-{symbol}/risk-assessment.md`
+- risk-specialist (sonnet) reads Phase 1 files → `data/reports/{run_id}/risk-assessment.md`
 
 **Wait for Task to return. Verify file exists.**
 
 **Phase 3 - Decision (1 Task AFTER Phase 2):**
-- portfolio-manager (opus) reads all files → `data/reports/YYYY-MM-DD-{symbol}/decision.md`
+- portfolio-manager (opus) reads all files → `data/reports/{run_id}/decision.md`
 
 **IMPORTANT:** Do NOT spawn all 5 agents at once. Phase 2/3 agents MUST read files written by previous phases. Spawn them only after confirming previous phase files exist on disk.
 
@@ -122,7 +124,7 @@ The portfolio is split into TWO BOOKS with different mandates. Whenever you disc
 |---|---|---|
 | Job | Long-term conviction, ETF/narrative/on-chain plays | Tactical alpha, hedges, mean reversion, funding plays |
 | Holding | Days to months | Hours to days |
-| Direction | Long-biased (rare inverse setups) | Long + short equally |
+| Direction | Long only | Long + short equally |
 | Leverage | 1x always | 2-5x typical, max 10x |
 | SL distance | 8-15% (let thesis breathe) | 2-4% (leverage compensates) |
 | R/R min | 3:1 | 2:1 |
@@ -158,11 +160,11 @@ See `agents/portfolio-manager.md` § "Two Books, Two Mindsets" for the full rule
 |--------|-------|-------------|
 | crypto-data | 11 | CoinGecko API (market metadata: fear/greed, dominance, rankings — NOT for live prices) |
 | crypto-exchange | 15 | CCXT multi-exchange (orderbooks, OHLCV, volume, arbitrage) |
-| crypto-technical | 14 | CCXT + calculated (RSI, MACD, Bollinger, patterns, signals) |
+| crypto-technical | 15 | CCXT + calculated (RSI, MACD, Bollinger, patterns, signals) |
 | crypto-futures | 10 | CCXT futures (funding rates, OI, long/short, liquidations) |
 | crypto-advanced-indicators | 8 | CCXT (OBV, MFI, ADX, Ichimoku, VWAP, Pivot Points) |
 | crypto-market-microstructure | 6 | CCXT (orderbook depth, imbalance, spoofing, market impact) |
-| crypto-learning-db | 18 | SQLite (trades, predictions, patterns, summaries, track records, trade modifications) |
+| crypto-learning-db | 21 | SQLite (trades, predictions, patterns, summaries, track records, trade modifications) |
 | crypto-polymarket | 6 | Polymarket Gamma API (prediction market probabilities — wisdom of crowds priced in real capital) |
 | crypto-defillama | 7 | DefiLlama API (TVL by chain/protocol, stablecoin supply, DEX volume, on-chain capital flows) |
 
@@ -200,6 +202,7 @@ The system learns from every trade through a **SQLite-backed cognitive memory** 
 
 | Table | Purpose |
 |-------|---------|
+| `decisions` | Per-book verdicts, versioned setups and shadow outcomes |
 | `trades` | All open and closed trades with full metadata |
 | `predictions` | Testable predictions from each agent (with NL evaluations) |
 | `trade_modifications` | SL/TP change history with NL reasons |

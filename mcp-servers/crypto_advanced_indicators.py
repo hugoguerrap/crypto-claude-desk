@@ -16,6 +16,8 @@ Provides advanced technical indicators beyond the basic server.
 """
 
 import ccxt
+from closed_bars import closed_frame
+from paper_engine import pair
 from fastmcp import FastMCP
 from typing import Dict, List, Any, Optional
 import pandas as pd
@@ -71,12 +73,7 @@ DIVERGENCE_MAX_AGE = 10  # Older swings are stale, not a current signal
 
 def _fetch_ohlcv(symbol: str, timeframe: str = "1h", limit: int = 100):
     """Helper: Fetch OHLCV data."""
-    formatted_symbol = f"{symbol}/USDT"
-    ohlcv = EXCHANGE.fetch_ohlcv(formatted_symbol, timeframe, limit=limit)
-
-    df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-    df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-    return df
+    return closed_frame(EXCHANGE, pair(symbol), timeframe, limit)
 
 
 @mcp.tool()
@@ -427,10 +424,10 @@ def calculate_ichimoku(
             "symbol": symbol,
             "timeframe": timeframe,
             "current_price": float(current_price),
-            "tenkan_sen": round(float(tenkan), 2),
-            "kijun_sen": round(float(kijun), 2),
-            "senkou_span_a": round(float(senkou_a), 2),
-            "senkou_span_b": round(float(senkou_b), 2),
+            "tenkan_sen": float(tenkan),
+            "kijun_sen": float(kijun),
+            "senkou_span_a": float(senkou_a),
+            "senkou_span_b": float(senkou_b),
             "cloud_color": cloud_color,
             "signals": signals,
         }
@@ -514,11 +511,11 @@ def calculate_vwap(
             "timeframe": timeframe,
             "periods": periods,
             "current_price": float(current_price),
-            "vwap": round(float(vwap), 2),
-            "vwap_upper_1": round(float(vwap_upper_1), 2),
-            "vwap_upper_2": round(float(vwap_upper_2), 2),
-            "vwap_lower_1": round(float(vwap_lower_1), 2),
-            "vwap_lower_2": round(float(vwap_lower_2), 2),
+            "vwap": float(vwap),
+            "vwap_upper_1": float(vwap_upper_1),
+            "vwap_upper_2": float(vwap_upper_2),
+            "vwap_lower_1": float(vwap_lower_1),
+            "vwap_lower_2": float(vwap_lower_2),
             "signal": signal,
             "interpretation": interpretation,
         }
@@ -561,10 +558,10 @@ def calculate_pivot_points(
 
         df = _fetch_ohlcv(symbol, timeframe, periods)
 
-        # Use previous period data
-        high = df['high'].iloc[-2]
-        low = df['low'].iloc[-2]
-        close = df['close'].iloc[-2]
+        # The last row is already closed
+        high = df['high'].iloc[-1]
+        low = df['low'].iloc[-1]
+        close = df['close'].iloc[-1]
 
         # Pivot Point
         pivot = (high + low + close) / 3
@@ -595,21 +592,21 @@ def calculate_pivot_points(
             "symbol": symbol,
             "timeframe": timeframe,
             "current_price": float(current_price),
-            "pivot": round(float(pivot), 2),
+            "pivot": float(pivot),
             "resistances": {
-                "R1": round(float(r1), 2),
-                "R2": round(float(r2), 2),
-                "R3": round(float(r3), 2),
+                "R1": float(r1),
+                "R2": float(r2),
+                "R3": float(r3),
             },
             "supports": {
-                "S1": round(float(s1), 2),
-                "S2": round(float(s2), 2),
-                "S3": round(float(s3), 2),
+                "S1": float(s1),
+                "S2": float(s2),
+                "S3": float(s3),
             },
             "closest_level": {
                 "level": closest_level[0],
-                "price": round(float(closest_level[1]), 2),
-                "distance": round(float(current_price - closest_level[1]), 2)
+                "price": float(closest_level[1]),
+                "distance": float(current_price - closest_level[1])
             }
         }
 

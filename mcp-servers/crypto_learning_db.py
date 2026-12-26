@@ -13,6 +13,7 @@ what they need instead of loading entire files into context.
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -20,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from fastmcp import FastMCP
+
+import paper_engine as engine
+import paper_replay
+from paper_replay import timestamp_ms, next_minute
+
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -119,6 +125,20 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
     CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy_type);
 
+    CREATE TABLE IF NOT EXISTS decisions (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, symbol TEXT NOT NULL,
+        book TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL,
+        decided_at TEXT NOT NULL, version TEXT NOT NULL, strategy TEXT NOT NULL,
+        trade_id TEXT UNIQUE REFERENCES trades(id), supersedes_id TEXT REFERENCES decisions(id),
+        context TEXT NOT NULL, ai_cost REAL, probability REAL,
+        side TEXT, entry REAL, stop REAL, target REAL, expires_ms INTEGER,
+        cursor_ms INTEGER, filled_ms INTEGER, state TEXT NOT NULL,
+        exit_ms INTEGER, exit_price REAL, outcome TEXT, net_r REAL, funding REAL DEFAULT 0,
+        UNIQUE(run_id, book)
+    );
+    CREATE INDEX IF NOT EXISTS idx_decisions_time ON decisions(decided_at);
+    CREATE INDEX IF NOT EXISTS idx_decisions_state ON decisions(state);
+
     CREATE TABLE IF NOT EXISTS predictions (
         id              TEXT PRIMARY KEY,
         trade_id        TEXT NOT NULL,
@@ -194,24 +214,19 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     """)
     conn.commit()
 
-    # Schema migrations for existing databases.
-    for migration in (
-        "ALTER TABLE predictions ADD COLUMN evaluation TEXT",
-        "DROP TABLE IF EXISTS scorecard_history",
-        "DROP TABLE IF EXISTS agent_scorecards",
-    ):
-        try:
-            conn.execute(migration)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column/table already exists or already dropped
-
-    # Seed default portfolio state if missing.
-    cur = conn.execute("SELECT COUNT(*) FROM portfolio_state")
-    if cur.fetchone()[0] == 0:
-        conn.execute(
-            "INSERT INTO portfolio_state(id) VALUES(1)"
-        )
+    # Additive, serialized migration. Preserve historical fills and results.
+    conn.execute("BEGIN IMMEDIATE")
+    for table, fields in {
+        "predictions": {"evaluation": "TEXT"},
+        "trades": {"initial_risk": "REAL", "tick_size": "REAL", "fee_bps": "REAL",
+                   "fees_usd": "REAL", "funding_usd": "REAL DEFAULT 0",
+                   "cursor_ms": "INTEGER", "policy_version": "TEXT"},
+    }.items():
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in fields.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    conn.execute("INSERT OR IGNORE INTO portfolio_state(id) VALUES(1)")
     conn.commit()
 
 
@@ -236,6 +251,151 @@ def _rows_to_list(rows: list[sqlite3.Row]) -> list[dict]:
 # ===================================================================
 
 
+def add_decision(conn, run_id, symbol, book, verdict, reason, now, strategy, context,
+                 ai_cost, trade_id=None, scenario=None, probability=None):
+    if not run_id.strip() or book not in engine.POLICIES:
+        raise ValueError("Missing run_id or invalid book")
+    if ai_cost is not None and not (0 <= ai_cost < float("inf")):
+        raise ValueError("Invalid AI cost")
+    if probability is not None and (not scenario or not 0 <= probability <= 1):
+        raise ValueError("Expected P(net profit | filled) between zero and one")
+    previous = conn.execute("""SELECT id FROM decisions WHERE symbol=? AND book=?
+                             ORDER BY decided_at DESC LIMIT 1""", (symbol, book)).fetchone()
+    decision_id = run_id + ":" + book
+    data = dict(id=decision_id, run_id=run_id, symbol=symbol, book=book, verdict=verdict,
+                reason=reason, decided_at=now, version=engine.VERSION, strategy=strategy,
+                trade_id=trade_id, supersedes_id=previous[0] if previous else None,
+                context=context, ai_cost=ai_cost, probability=probability,
+                state="open" if trade_id else "observed")
+    if scenario:
+        side, entry, stop, target, tick, minutes = scenario
+        engine.check_levels(side, entry, stop, target, tick)
+        if (book == "spot" and side != "long") or not 1 <= minutes <= 525600:
+            raise ValueError("Invalid book direction or shadow horizon")
+        start = next_minute(now)
+        data.update(side=side, entry=entry, stop=stop, target=target, state="waiting",
+                    cursor_ms=start, expires_ms=start + minutes * 60000)
+    conn.execute(f"INSERT INTO decisions ({','.join(data)}) VALUES ({','.join('?' for _ in data)})",
+                 tuple(data.values()))
+    return data
+
+
+@mcp.tool()
+def record_decision(run_id: str, symbol: str, book: str, verdict: str, reason: str,
+                    strategy: str = "", context: str = "{}", ai_cost: float | None = None,
+                    side: str = "", entry: float = 0, stop: float = 0, target: float = 0,
+                    tick_size: float = 0, minutes: int = 0, probability: float | None = None) -> dict:
+    """Log WAIT/REJECT per report slug and book. Optional research-only Binance limit
+    scenario requires side, entry, stop, target, tick_size and lifetime in minutes.
+    probability is P(net profit | filled). Superseded scenarios remain research only."""
+    conn = _init_db()
+    try:
+        if verdict not in ("WAIT", "REJECT") or not reason.strip():
+            raise ValueError("Expected WAIT/REJECT and a reason. EXECUTE uses record_trade.")
+        scenario = (side, entry, stop, target, tick_size, minutes)
+        conn.execute("BEGIN IMMEDIATE")
+        data = add_decision(conn, run_id, engine.pair(symbol), book, verdict, reason,
+                            _now_iso(), strategy, context, ai_cost,
+                            scenario=scenario if any(scenario) else None, probability=probability)
+        conn.commit()
+        return {"status": "success", "decision": data}
+    except Exception as exc:
+        conn.rollback()
+        return {"status": "error", "error": str(exc)}
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def decision_stats(symbol: str = "", book: str = "", strategy: str = "", run_id: str = "") -> dict:
+    """Supply run_id for exact records. Otherwise compare shadow and paper outcomes, excluding unfilled from R."""
+    conn = _init_db()
+    try:
+        if run_id:
+            rows = conn.execute("SELECT * FROM decisions WHERE run_id=? ORDER BY book", (run_id,))
+            return {"status": "success", "decisions": _rows_to_list(rows.fetchall())}
+        rows = conn.execute("""SELECT book, verdict, COUNT(*) AS decisions,
+            SUM(state='expired') AS unfilled, SUM(state='waiting') AS waiting,
+            SUM(state IN ('filled','open')) AS active, COUNT(net_r) AS evaluated,
+            AVG(net_r) AS mean_net_r, SUM(net_r>0) AS profitable,
+            SUM(net_r<0) AS losing, SUM(ai_cost) AS reported_cost, COUNT(ai_cost) AS cost_samples,
+            AVG((probability-(net_r>0))*(probability-(net_r>0))) AS brier
+            FROM decisions WHERE (?='' OR symbol=?) AND (?='' OR book=?) AND (?='' OR strategy=?)
+            GROUP BY book, verdict""", (symbol, engine.pair(symbol) if symbol else "",
+                                         book, book, strategy, strategy)).fetchall()
+        agents = conn.execute("""SELECT p.agent, COUNT(*) AS samples,
+            AVG(p.status='correct') AS accuracy,
+            AVG(CASE WHEN p.confidence BETWEEN 0 AND 1 THEN
+                 (p.confidence-(p.status='correct'))*(p.confidence-(p.status='correct')) END) AS brier
+            FROM predictions p JOIN trades t ON p.trade_id=t.id
+            WHERE p.status IN ('correct','incorrect') AND (?='' OR p.symbol=?)
+            AND (?='' OR t.portfolio_type=?) AND (?='' OR t.strategy_type=?)
+            GROUP BY p.agent ORDER BY p.agent""",
+            (symbol, engine.pair(symbol) if symbol else "", book, book, strategy, strategy)).fetchall()
+        return {"status": "success", "groups": _rows_to_list(rows), "agents": _rows_to_list(agents)}
+    finally:
+        conn.close()
+
+
+def _replay_item(conn, row, shadow, cutoff, cache):
+    start = row["cursor_ms"]
+    if start is None:
+        raise ValueError("Legacy trade has no replay cursor. Reconcile it manually.")
+    book = row["book" if shadow else "portfolio_type"]
+    end = min(start + 1000 * 60000, cutoff, row["expires_ms"] if shadow else cutoff)
+    if start >= end:
+        return {"state": "current"}
+    key = row["symbol"], book, start, end
+    if key not in cache:
+        cache[key] = paper_replay.fetch_window(*key)
+    outcome = paper_replay.replay(row, *cache[key], end, shadow)
+    conn.execute("BEGIN IMMEDIATE")
+    if shadow:
+        changed = conn.execute("""UPDATE decisions SET cursor_ms=:cursor_ms, state=:state,
+            filled_ms=:filled_ms, exit_price=:exit_price, exit_ms=:exit_ms, outcome=:outcome,
+            net_r=:net_r, funding=:funding WHERE id=:id AND cursor_ms=:start
+            AND state IN ('waiting','filled')""", {**row, "start": start})
+    else:
+        changed = conn.execute("""UPDATE trades SET cursor_ms=:cursor_ms, funding_usd=:funding_usd
+            WHERE id=:id AND cursor_ms=:start AND status='open'
+            AND stop_loss=:stop_loss AND take_profit=:take_profit""", {**row, "start": start})
+    if changed.rowcount != 1:
+        raise ValueError("Concurrent change. Refresh and retry.")
+    result = {"state": row["state"] if shadow else "open",
+              "more": not outcome and end < (min(cutoff, row["expires_ms"]) if shadow else cutoff)}
+    if outcome:
+        result.update(outcome)
+        if not shadow:
+            result.update(_settle(conn, row, outcome["exit_price"], outcome["reason"],
+                                  row["funding_usd"], paper_replay.iso_time(outcome["exit_ms"])))
+            result["state"] = "closed"
+    conn.commit()
+    return result
+
+
+@mcp.tool()
+def replay_monitor() -> dict:
+    """Replay closed Binance 1m bars and signed funding for paper and shadow books.
+    Repeat while more=true. Network gaps return explicit errors and preserve cursors."""
+    conn = _init_db()
+    try:
+        cutoff = timestamp_ms(_now_iso()) // 60000 * 60000
+        cache, items = {}, []
+        for shadow, sql in [(False, "SELECT * FROM trades WHERE status='open'"),
+                            (True, "SELECT * FROM decisions WHERE state IN ('waiting','filled')")]:
+            for record in conn.execute(sql).fetchall():
+                try:
+                    result = _replay_item(conn, dict(record), shadow, cutoff, cache)
+                except Exception as exc:
+                    conn.rollback()
+                    result = {"error": str(exc)}
+                items.append({"id": record["id"], "shadow": shadow, **result})
+        return {"status": "partial" if any("error" in i for i in items) else "success",
+                "more": any(i.get("more") for i in items), "items": items}
+    finally:
+        conn.close()
+
+
 def _record_trade(
     trade_id: str,
     symbol: str,
@@ -251,9 +411,19 @@ def _record_trade(
     key_assumptions: str = "[]",
     agent_signals: str = "{}",
     learning: str = "{}",
+    tick_size: float = 0,
+    run_id: str = "",
+    ai_cost: float | None = None,
 ) -> dict:
     conn = _init_db()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        if not trade_id.strip():
+            raise ValueError("Missing trade ID")
+        symbol = engine.pair(symbol)
+        risk = engine.validate_open(conn, portfolio_type, side, entry_price, stop_loss,
+                                    take_profit, usd_amount, leverage, tick_size)
+        now = _now_iso()
         conn.execute(
             """INSERT INTO trades
                (id, symbol, side, portfolio_type, entry_price, usd_amount,
@@ -262,8 +432,14 @@ def _record_trade(
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open')""",
             (trade_id, symbol.upper(), side, portfolio_type, entry_price,
              usd_amount, leverage, stop_loss, take_profit, strategy_type,
-             _now_iso(), reasoning, key_assumptions, agent_signals, learning),
+             now, reasoning, key_assumptions, agent_signals, learning),
         )
+        conn.execute("""UPDATE trades SET tick_size=?, initial_risk=?, fee_bps=?,
+                     policy_version=?,cursor_ms=? WHERE id=?""",
+                     (tick_size, risk, engine.POLICIES[portfolio_type].fee_bps,
+                      engine.VERSION, next_minute(now), trade_id))
+        add_decision(conn, run_id or trade_id, symbol, portfolio_type, "EXECUTE",
+                     reasoning, now, strategy_type, learning, ai_cost, trade_id=trade_id)
         bal_col = "spot_balance" if portfolio_type == "spot" else "futures_balance"
         conn.execute(
             f"UPDATE portfolio_state SET {bal_col} = {bal_col} - ?, "
@@ -279,54 +455,51 @@ def _record_trade(
         conn.close()
 
 
-def _close_trade(
-    trade_id: str,
-    exit_price: float,
-    close_reason: str = "",
-) -> dict:
+def _settle(conn, t, exit_price, close_reason, funding, now):
+    if t["portfolio_type"] == "spot" and funding != 0:
+        raise ValueError("Spot cannot carry funding")
+    book = t["portfolio_type"]
+    fee = t["fee_bps"] if t["fee_bps"] is not None else engine.POLICIES[book].fee_bps
+    amount = t["usd_amount"]
+    net, fees = engine.net_result(t["side"], t["entry_price"], exit_price,
+                                   amount * t["leverage"], fee, funding)
+    net = round(net, 8)
+    pct = round(net * 100 / amount, 6)
+    result = "win" if net > 0 else "loss" if net < 0 else None
+    changed = conn.execute(
+        """UPDATE trades SET exit_price=?, closed_at=?, close_reason=?, pnl_usd=?,
+           pnl_percent=?, result=?, status='closed', fees_usd=?, funding_usd=?
+           WHERE id=? AND status='open'""",
+        (exit_price, now, close_reason, net, pct, result, fees, funding, t["id"]))
+    if changed.rowcount != 1:
+        raise ValueError("Trade already settled")
+    bal = book + "_balance"
+    conn.execute(f"""UPDATE portfolio_state SET {bal}=ROUND({bal}+?+?,8),
+                 wins=wins+?,losses=losses+?,total_pnl=ROUND(total_pnl+?,8),
+                 updated_at=? WHERE id=1""",
+                 (amount, net, result == "win", result == "loss", net, _now_iso()))
+    conn.execute("""UPDATE decisions SET state='closed',exit_ms=?,exit_price=?,
+                  outcome=?,net_r=?,funding=? WHERE trade_id=?""",
+                 (timestamp_ms(now), exit_price, close_reason,
+                  net / t["initial_risk"] if t["initial_risk"] else None, funding, t["id"]))
+    return {"status": "success", "trade_id": t["id"], "result": result or "breakeven",
+            "pnl_usd": net, "fees_usd": fees, "funding_usd": funding, "pnl_percent": pct}
+
+
+def _close_trade(trade_id: str, exit_price: float, close_reason: str = "",
+                 funding_usd: float | None = None) -> dict:
     conn = _init_db()
     try:
-        row = conn.execute(
-            "SELECT * FROM trades WHERE id = ? AND status = 'open'", (trade_id,)
-        ).fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM trades WHERE id=? AND status='open'", (trade_id,)).fetchone()
         if not row:
             return {"status": "error", "error": f"No open trade {trade_id}"}
-        t = dict(row)
-        entry = t["entry_price"]
-        leverage = t["leverage"]
-        amount = t["usd_amount"]
-        if t["side"] == "long":
-            pnl_pct = ((exit_price - entry) / entry) * 100 * leverage
-        else:
-            pnl_pct = ((entry - exit_price) / entry) * 100 * leverage
-        pnl_usd = amount * (pnl_pct / 100)
-        result = "win" if pnl_usd >= 0 else "loss"
-        now = _now_iso()
-        conn.execute(
-            """UPDATE trades SET exit_price=?, closed_at=?, close_reason=?,
-               pnl_usd=?, pnl_percent=?, result=?, status='closed'
-               WHERE id=?""",
-            (exit_price, now, close_reason, round(pnl_usd, 2),
-             round(pnl_pct, 4), result, trade_id),
-        )
-        bal_col = "spot_balance" if t["portfolio_type"] == "spot" else "futures_balance"
-        win_inc = 1 if result == "win" else 0
-        loss_inc = 1 if result == "loss" else 0
-        conn.execute(
-            f"""UPDATE portfolio_state SET
-                {bal_col} = {bal_col} + ? + ?,
-                wins = wins + ?, losses = losses + ?,
-                total_pnl = total_pnl + ?, updated_at = ?
-                WHERE id = 1""",
-            (amount, round(pnl_usd, 2), win_inc, loss_inc,
-             round(pnl_usd, 2), now),
-        )
+        if row["cursor_ms"] is not None and row["cursor_ms"] < timestamp_ms(_now_iso()) // 60000 * 60000:
+            raise ValueError("Replay closed candles before a manual close")
+        funding = row["funding_usd"] if funding_usd is None else funding_usd
+        answer = _settle(conn, row, exit_price, close_reason, funding, _now_iso())
         conn.commit()
-        return {
-            "status": "success", "trade_id": trade_id,
-            "result": result, "pnl_usd": round(pnl_usd, 2),
-            "pnl_percent": round(pnl_pct, 4),
-        }
+        return answer
     except Exception as e:
         conn.rollback()
         return {"status": "error", "error": str(e)}
@@ -343,6 +516,7 @@ def _update_trade(
     """Update SL/TP on an open trade. Logs every change with NL reason."""
     conn = _init_db()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT * FROM trades WHERE id = ? AND status = 'open'", (trade_id,)
         ).fetchone()
@@ -350,6 +524,20 @@ def _update_trade(
             return {"status": "error", "error": f"No open trade {trade_id}"}
         t = dict(row)
         now = _now_iso()
+        d = engine.direction(t["side"])
+        stop = t["stop_loss"] if stop_loss is None else stop_loss
+        target = t["take_profit"] if take_profit is None else take_profit
+        engine.positive(stop, target)
+        if t["cursor_ms"] is None or t["cursor_ms"] < timestamp_ms(now) // 60000 * 60000:
+            raise ValueError("Replay closed candles before amending protective levels")
+        if any(Decimal(str(x)) % Decimal(str(t["tick_size"])) for x in (stop, target)):
+            raise ValueError("Price is off the market tick grid")
+        if d * (stop - t["stop_loss"]) < 0 or d * (target - stop) <= 0:
+            raise ValueError("Stop cannot widen or cross target")
+        risk, reward = engine.expected_payoffs(t["side"], t["entry_price"], stop, target,
+                                               t["usd_amount"] * t["leverage"], t["fee_bps"])
+        if reward <= 0 or reward < engine.POLICIES[t["portfolio_type"]].min_rr * risk:
+            raise ValueError("Invalid adjusted reward/risk")
         changes: list[dict] = []
 
         if stop_loss is not None and stop_loss != t["stop_loss"]:
@@ -417,11 +605,15 @@ def _query_trades(
     result: str = "",
     limit: int = 20,
     offset: int = 0,
+    trade_id: str = "",
 ) -> dict:
     conn = _init_db()
     try:
         clauses: list[str] = []
         params: list[Any] = []
+        if trade_id:
+            clauses.append("id = ?")
+            params.append(trade_id)
         if symbol:
             clauses.append("symbol = ?")
             params.append(symbol.upper())
@@ -519,6 +711,7 @@ def _validate_prediction(
     """
     conn = _init_db()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         pred = _row_to_dict(
             conn.execute("SELECT * FROM predictions WHERE id = ?", (prediction_id,)).fetchone()
         )
@@ -711,7 +904,7 @@ def _generate_summary(period: str = "", summary_type: str = "monthly") -> dict:
 
         total = len(trades)
         wins = sum(1 for t in trades if t["result"] == "win")
-        losses = total - wins
+        losses = sum(1 for t in trades if t["result"] == "loss")
         total_pnl = sum(t["pnl_usd"] or 0 for t in trades)
         win_rate = wins / total if total > 0 else 0
 
@@ -751,7 +944,7 @@ def _generate_summary(period: str = "", summary_type: str = "monthly") -> dict:
             f"# Trading Summary: {period} ({summary_type})",
             "",
             f"**Total trades:** {total} | **Wins:** {wins} | "
-            f"**Losses:** {losses} | **Win Rate:** {win_rate:.0%}",
+            f"**Losses:** {losses} | **Flat:** {total - wins - losses} | **Win Rate:** {win_rate:.0%}",
             f"**Total PnL:** ${total_pnl:+,.2f}",
             "",
             "## Agent Performance",
@@ -835,6 +1028,9 @@ def _get_trade_stats(symbol: str = "", strategy_type: str = "") -> dict:
                     COUNT(*) as total,
                     SUM(CASE WHEN result='win' THEN 1 ELSE 0 END) as wins,
                     SUM(CASE WHEN result='loss' THEN 1 ELSE 0 END) as losses,
+                    AVG(pnl_usd) as expectancy_usd,
+                    AVG(pnl_usd / initial_risk) as mean_net_r,
+                    COUNT(initial_risk) as risk_samples,
                     ROUND(AVG(pnl_percent),2) as avg_pnl_pct,
                     ROUND(SUM(pnl_usd),2) as total_pnl,
                     ROUND(AVG(CASE WHEN result='win' THEN pnl_percent END),2) as avg_win_pct,
@@ -858,6 +1054,9 @@ def _migrate_from_json(json_dir: str = "") -> dict:
     conn = _init_db()
     migrated = {"trades": 0, "predictions": 0, "patterns": 0}
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM trades LIMIT 1").fetchone():
+            raise ValueError("Import requires an empty ledger. Existing balances are protected.")
         # Portfolio / trades
         pf = json_path / "portfolio.json"
         if not pf.exists():
@@ -1018,7 +1217,7 @@ def _get_prediction_track_record(
                     FROM predictions p
                     LEFT JOIN trades t ON p.trade_id = t.id
                     WHERE {base_where}
-                      AND p.validated_at >= datetime('now', ?)""",
+                      AND datetime(p.validated_at) >= datetime('now', ?)""",
                 base_params + [f"-{days} days"],
             ).fetchone()
             total = r[0] or 0
@@ -1097,7 +1296,7 @@ def _find_expired_predictions(current_prices: str = "{}") -> dict:
             """SELECT * FROM predictions
                WHERE status = 'pending'
                  AND timeframe_hours > 0
-                 AND datetime(created_at, '+' || CAST(timeframe_hours AS INTEGER) || ' hours')
+                 AND datetime(created_at, '+' || ROUND(timeframe_hours * 3600) || ' seconds')
                      < datetime('now')
                ORDER BY created_at""",
         ).fetchall()
@@ -1133,7 +1332,7 @@ def _find_expired_predictions(current_prices: str = "{}") -> dict:
                WHERE status = 'pending'
                  AND timeframe_hours > 0
                  AND (target_value IS NULL OR target_value = 0)
-                 AND datetime(created_at, '+' || CAST(timeframe_hours AS INTEGER) || ' hours')
+                 AND datetime(created_at, '+' || ROUND(timeframe_hours * 3600) || ' seconds')
                      < datetime('now')
                ORDER BY created_at""",
         ).fetchall()
@@ -1162,7 +1361,7 @@ def _get_db_stats() -> dict:
     try:
         tables = {}
         for table in ("trades", "predictions", "patterns", "summaries",
-                       "trade_modifications", "portfolio_state"):
+                       "trade_modifications", "portfolio_state", "decisions"):
             count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             tables[table] = count
         db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
@@ -1188,19 +1387,20 @@ def record_trade(trade_id: str, symbol: str, side: str, portfolio_type: str,
                  stop_loss: float = 0, take_profit: float = 0,
                  strategy_type: str = "", reasoning: str = "",
                  key_assumptions: str = "[]", agent_signals: str = "{}",
-                 learning: str = "{}") -> dict:
-    """Record a new open trade and deduct from portfolio balance."""
+                 learning: str = "{}", tick_size: float = 0, run_id: str = "",
+                 ai_cost: float | None = None) -> dict:
+    """Record a Binance paper fill. Supply tick_size, run_id, actual fill, SL and TP. usd_amount is cash or margin."""
     return _record_trade(trade_id, symbol, side, portfolio_type, entry_price,
                          usd_amount, leverage, stop_loss, take_profit,
                          strategy_type, reasoning, key_assumptions,
-                         agent_signals, learning)
+                         agent_signals, learning, tick_size, run_id, ai_cost)
 
 
 @mcp.tool()
 def close_trade(trade_id: str, exit_price: float,
-                close_reason: str = "") -> dict:
-    """Close an open trade, calculate PnL, update portfolio balance."""
-    return _close_trade(trade_id, exit_price, close_reason)
+                close_reason: str = "", funding_usd: float | None = None) -> dict:
+    """Manual paper fill. Supply total signed funding received, or use accrued funding."""
+    return _close_trade(trade_id, exit_price, close_reason, funding_usd)
 
 
 @mcp.tool()
@@ -1221,9 +1421,9 @@ def get_trade_modifications(trade_id: str = "", limit: int = 20) -> dict:
 
 @mcp.tool()
 def query_trades(symbol: str = "", status: str = "", strategy_type: str = "",
-                 result: str = "", limit: int = 20, offset: int = 0) -> dict:
+                 result: str = "", limit: int = 20, offset: int = 0, trade_id: str = "") -> dict:
     """Query trades with optional filters. Returns only matching rows, not everything."""
-    return _query_trades(symbol, status, strategy_type, result, limit, offset)
+    return _query_trades(symbol, status, strategy_type, result, limit, offset, trade_id)
 
 
 @mcp.tool()
@@ -1314,7 +1514,7 @@ def get_trade_stats(symbol: str = "", strategy_type: str = "") -> dict:
 @mcp.tool()
 def migrate_from_json(json_dir: str = "") -> dict:
     """Migrate data from JSON files (portfolio.json, predictions.json, etc.) into SQLite.
-    Only needs to be run once. Safe to re-run (skips existing records)."""
+    Only import into an empty ledger."""
     return _migrate_from_json(json_dir)
 
 

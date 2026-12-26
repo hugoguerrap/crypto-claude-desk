@@ -4,7 +4,7 @@ import fs from "node:fs";
 
 let _db: Database.Database | null = null;
 
-const DB_PATH = path.resolve(process.cwd(), "..", "data", "db", "learning.db");
+const DB_PATH = path.resolve(process.env.CRYPTO_DB_DIR || path.join(process.cwd(), "..", "data", "db"), "learning.db");
 
 /** True once `/setup` + at least one analysis have created the DB on disk. */
 export function isDbInitialized(): boolean {
@@ -71,7 +71,7 @@ function getDb(): Database.Database {
     return _db;
   }
   _db = new Database(DB_PATH, { readonly: true, fileMustExist: true });
-  _db.pragma("journal_mode = WAL");
+
   return _db;
 }
 
@@ -286,7 +286,7 @@ export function getSymbolStats(symbol: string): SymbolStats | null {
   if (total === 0) return null;
   const wins = (row.wins as number) ?? 0;
   const losses = (row.losses as number) ?? 0;
-  const closed = wins + losses;
+  const closed = Number(row.total ?? 0) - Number(row.open_count ?? 0);
   return {
     symbol: symbol.toUpperCase(),
     total,
@@ -394,7 +394,7 @@ export function getStatsByBook(book: "spot" | "futures") {
     .get(book) as Record<string, number | null>;
   const wins = row.wins ?? 0;
   const losses = row.losses ?? 0;
-  const closed = wins + losses;
+  const closed = Number(row.total ?? 0) - Number(row.open_count ?? 0);
   const winRate = closed > 0 ? (wins / closed) * 100 : 0;
   return {
     total: row.total ?? 0,
@@ -428,7 +428,7 @@ export function getStats() {
     .get() as Record<string, number | null>;
   const wins = row.wins ?? 0;
   const losses = row.losses ?? 0;
-  const closed = wins + losses;
+  const closed = Number(row.total ?? 0) - Number(row.open_count ?? 0);
   const winRate = closed > 0 ? (wins / closed) * 100 : 0;
   const grossWin = row.gross_win ?? 0;
   const grossLoss = row.gross_loss ?? 0;
@@ -507,107 +507,81 @@ export type ReportSummary = {
   files: string[];
 };
 
-export function getAllReports(): ReportSummary[] {
-  const reportsDir = path.resolve(process.cwd(), "..", "data", "reports");
-  if (!fs.existsSync(reportsDir)) return [];
-  const dirs = fs
-    .readdirSync(reportsDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
-    .map((d) => d.name)
-    .sort()
-    .reverse();
-  return dirs.map((slug) => {
-    const parts = slug.split("-");
-    const date = parts.slice(0, 3).join("-");
-    const symbol = parts.slice(3).join("-");
-    const dirPath = path.join(reportsDir, slug);
-    const files = fs
-      .readdirSync(dirPath)
-      .filter((f) => f.endsWith(".md"))
-      .sort();
-    let verdict: string | null = null;
-    const decisionPath = path.join(dirPath, "decision.md");
-    if (fs.existsSync(decisionPath)) {
-      const content = fs.readFileSync(decisionPath, "utf-8");
-      const m = content.match(/VERDICT[:\s]*([A-Z_]+)/);
-      verdict = m?.[1] ?? null;
-    }
-    return { slug, date, symbol, verdict, files };
-  });
+const reportsDir = path.resolve(process.cwd(), "..", "data", "reports");
+const reportSlug = /^(\d{4}-\d{2}-\d{2})-([A-Za-z0-9]+)(?:-run[\w-]+)?$/;
+
+function hasDecisions() {
+  return Boolean(getDb().prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").get());
 }
 
-export type ReportDetail = {
-  slug: string;
-  date: string;
-  symbol: string;
-  verdict: string | null;
+export function getDecisionMetrics() {
+  if (!hasDecisions()) return [];
+  return getDb().prepare(`SELECT book, verdict, COUNT(*) as total, COUNT(net_r) as evaluated,
+    SUM(state='expired') as expired, SUM(state IN ('waiting','filled','open')) as active,
+    AVG(net_r) as meanR, SUM(net_r>0) as profitable, SUM(net_r<0) as losing,
+    SUM(ai_cost) as cost, COUNT(ai_cost) as costSamples,
+    AVG((probability-(net_r>0))*(probability-(net_r>0))) as brier
+    FROM decisions GROUP BY book, verdict ORDER BY book, verdict`).all() as {
+      book: string; verdict: string; total: number; evaluated: number; expired: number; active: number;
+      meanR: number | null; profitable: number | null; losing: number | null;
+      cost: number | null; costSamples: number; brier: number | null;
+    }[];
+}
+
+function legacyVerdict(content: string) {
+  const text = content.replaceAll("*", "");
+  const explicit = text.match(/^\s*(?:#+\s*)?(?:FINAL )?(?:VERDICT|DECISION)\s*[:\s]+(EXECUTE|WAIT|REJECT)\b/im);
+  if (explicit) return explicit[1].toUpperCase();
+  const books = [...text.matchAll(/^\|\s*(?:SPOT|FUTURES)\s*\|\s*(EXECUTE|WAIT|REJECT)\b/gim)];
+  return ["EXECUTE", "WAIT", "REJECT"].find(v => books.some(m => m[1].toUpperCase() === v)) ?? null;
+}
+
+export function getAllReports(): ReportSummary[] {
+  if (!fs.existsSync(reportsDir)) return [];
+  const recorded = new Map<string, {time: number; verdict: string}>();
+  if (hasDecisions()) {
+    const rows = getDb().prepare(`SELECT run_id, MAX(decided_at) as decided,
+      CASE WHEN SUM(verdict='EXECUTE')>0 THEN 'EXECUTE'
+           WHEN SUM(verdict='WAIT')>0 THEN 'WAIT' ELSE 'REJECT' END as verdict
+      FROM decisions GROUP BY run_id`).all() as {run_id:string; decided:string; verdict:string}[];
+    for (const r of rows) recorded.set(r.run_id, {time: Date.parse(r.decided), verdict: r.verdict});
+  }
+  const reports = [];
+  for (const dir of fs.readdirSync(reportsDir, {withFileTypes:true})) {
+    const slug = dir.name;
+    const match = reportSlug.exec(slug);
+    if (!dir.isDirectory() || !match) continue;
+    const [, date, symbol] = match;
+    const folder = path.join(reportsDir, slug);
+    const files = fs.readdirSync(folder).filter(f => f.endsWith(".md")).sort();
+    const file = path.join(folder, "decision.md");
+    const done = files.includes("decision.md");
+    const row = recorded.get(slug);
+    const verdict = done ? row?.verdict ?? legacyVerdict(fs.readFileSync(file, "utf8")) : null;
+    const time = row?.time ?? fs.statSync(done ? file : folder).mtimeMs;
+    reports.push({slug, date, symbol, verdict, files, time});
+  }
+  return reports.sort((a,b) => b.time - a.time);
+}
+
+export type ReportDetail = Omit<ReportSummary, "files"> & {
   files: { name: string; content: string }[];
 };
 
 export function getReportContent(slug: string): ReportDetail | null {
-  const reportsDir = path.resolve(process.cwd(), "..", "data", "reports", slug);
-  if (!fs.existsSync(reportsDir)) return null;
-  const parts = slug.split("-");
-  const date = parts.slice(0, 3).join("-");
-  const symbol = parts.slice(3).join("-");
+  const report = getAllReports().find(r => r.slug === slug);
+  if (!report) return null;
   const order = ["decision.md", "market-data.md", "technical-analysis.md", "news-sentiment.md", "risk-assessment.md"];
-  const fileNames = fs
-    .readdirSync(reportsDir)
-    .filter((f) => f.endsWith(".md"))
-    .sort((a, b) => {
-      const ia = order.indexOf(a);
-      const ib = order.indexOf(b);
-      if (ia === -1 && ib === -1) return a.localeCompare(b);
-      if (ia === -1) return 1;
-      if (ib === -1) return -1;
-      return ia - ib;
-    });
-  const files = fileNames.map((name) => ({
-    name,
-    content: fs.readFileSync(path.join(reportsDir, name), "utf-8"),
+  const index = (name: string) => order.includes(name) ? order.indexOf(name) : order.length;
+  const files = report.files.sort((a,b) => index(a) - index(b)).map(name => ({
+    name, content: fs.readFileSync(path.join(reportsDir, slug, name), "utf8"),
   }));
-  let verdict: string | null = null;
-  const decision = files.find((f) => f.name === "decision.md");
-  if (decision) {
-    const m = decision.content.match(/VERDICT[:\s]*([A-Z_]+)/);
-    verdict = m?.[1] ?? null;
-  }
-  return { slug, date, symbol, verdict, files };
+  return {...report, files};
 }
 
 export function getLatestDecision(): LatestDecision | null {
-  const reportsDir = path.resolve(process.cwd(), "..", "data", "reports");
-  if (!fs.existsSync(reportsDir)) return null;
-  const dirs = fs
-    .readdirSync(reportsDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
-    .map((d) => d.name)
-    .sort()
-    .reverse();
-  for (const d of dirs) {
-    const decisionPath = path.join(reportsDir, d, "decision.md");
-    if (fs.existsSync(decisionPath)) {
-      const content = fs.readFileSync(decisionPath, "utf-8");
-      const verdictMatch = content.match(/VERDICT[:\s]*([A-Z_]+)/);
-      const [date, ...symParts] = d.split("-").reduce<string[]>((acc, part, i) => {
-        if (i < 3) {
-          acc[0] = (acc[0] ? acc[0] + "-" : "") + part;
-        } else {
-          acc.push(part);
-        }
-        return acc;
-      }, [""]);
-      const files = fs
-        .readdirSync(path.join(reportsDir, d))
-        .filter((f) => f.endsWith(".md"));
-      return {
-        symbol: symParts.join("-") || d,
-        date,
-        verdict: verdictMatch?.[1] ?? null,
-        content,
-        files,
-      };
-    }
-  }
-  return null;
+  const report = getAllReports().find(r => r.verdict && r.files.includes("decision.md"));
+  if (!report) return null;
+  const content = fs.readFileSync(path.join(reportsDir, report.slug, "decision.md"), "utf8");
+  return {...report, content};
 }

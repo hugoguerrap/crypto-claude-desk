@@ -1,5 +1,11 @@
 # Crypto Trading Desk
 
+**V2 paper trading** · [Hướng dẫn chạy V2 bằng tiếng Việt](docs/v2.vi.md)
+
+Run `uv run --frozen python bin/paper.py screen BTC ETH HOME` to inspect completed candles without a model call.
+V2 adds per-book risk checks, minute replay, shadow decisions, net accounting and walk-forward baselines.
+The first ledger access upgrades SQLite in place. The dashboard no longer copies a cached plugin database on startup.
+
 > *I used to spend weeks building multi-agent systems with LangGraph, CrewAI, and AutoGen. Hundreds of lines of Python orchestration code, custom state machines, fragile message passing between agents. Then I realized Claude Code already has everything — subagents, MCP servers, persistent memory, model routing. I just needed to describe my agents in markdown and give them tools. This plugin is the result: 7 coordinated AI agents, 83 real-time tools, zero lines of orchestration code. It even learns from its own trades and can extend itself.*
 >
 > — [Hugo Guerra](https://github.com/hugoguerrap)
@@ -135,17 +141,17 @@ Phase 3 (~60 sec)
 
 Each agent writes a report file. The next phase reads those files. No message passing — just files on disk.
 
-### 95 MCP tools across 9 servers
+### 99 MCP tools across 9 servers
 
 | Server | Tools | What it provides |
 |--------|-------|-----------------|
 | crypto-data | 11 | Fear & Greed, dominance, rankings, categories (CoinGecko) |
 | crypto-exchange | 15 | Live prices, orderbooks, OHLCV, volume, arbitrage (5 exchanges via CCXT) |
-| crypto-technical | 14 | RSI, MACD, Bollinger, patterns, signals, backtesting |
+| crypto-technical | 15 | RSI, MACD, Bollinger, patterns, signals, backtesting |
 | crypto-futures | 10 | Funding rates, open interest, long/short ratios, liquidation levels |
 | crypto-advanced-indicators | 8 | OBV, MFI, ADX, Ichimoku, VWAP, Pivot Points, divergences |
 | crypto-market-microstructure | 6 | Orderbook depth, imbalance, spread, spoofing, market impact |
-| crypto-learning-db | 18 | Trade CRUD, predictions, track records, patterns, summaries, trade modifications (SQLite) |
+| crypto-learning-db | 21 | Trade CRUD, predictions, track records, patterns, summaries, trade modifications (SQLite) |
 | crypto-polymarket | 6 | Prediction market probabilities — wisdom of crowds priced in real capital (Polymarket Gamma) |
 | crypto-defillama | 7 | TVL by chain/protocol, stablecoin supply, DEX volume — on-chain capital flows (DefiLlama) |
 
@@ -314,7 +320,7 @@ crypto-trading-desk/
 ├── bin/                         # autopilot.sh wrapper for cron/headless execution
 ├── skills/                      # 8 slash commands (setup, quick, analyze, portfolio, close-trade, validate-predictions, monitor, create)
 ├── hooks/                       # SessionStart: creates data directories
-├── mcp-servers/                 # 9 Python MCP servers (95 tools total)
+├── mcp-servers/                 # 9 Python MCP servers (99 tools total)
 ├── mcp-servers.plugin.json      # MCP config for plugin distribution
 ├── .claude/workflows/           # Dynamic workflows (e.g. close-learning)
 ├── dashboard/                   # Next.js ops dashboard (reads the DB read-only, localhost only)

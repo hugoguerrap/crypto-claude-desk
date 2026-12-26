@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from typing import List, Dict, Optional, Union
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import time
 import logging
 
@@ -111,6 +111,13 @@ TIMEFRAMES = {
     '1w': '1 week',
     '1M': '1 month'
 }
+
+def _is_closed(open_ms, timeframe):
+    if timeframe == "1M":
+        closes = pd.Timestamp(open_ms, unit="ms", tz="UTC") + pd.DateOffset(months=1)
+        return closes.timestamp() <= time.time()
+    return open_ms + ccxt.Exchange.parse_timeframe(timeframe) * 1000 <= time.time() * 1000
+
 
 def safe_get_price_data(exchange, symbol):
     """Safely get price data from exchange with error handling"""
@@ -532,10 +539,10 @@ def compare_exchange_prices(symbol: str = "BTC/USDT") -> dict:
             'symbol': symbol,
             'exchanges': results,
             'analysis': {
-                'average_price': round(avg_price, 2),
+                'average_price': avg_price,
                 'min_price': min_price,
                 'max_price': max_price,
-                'price_spread_usd': round(price_spread, 2),
+                'price_spread_usd': price_spread,
                 'spread_percentage': round(spread_percentage, 4),
                 'best_buy_exchange': best_buy[0],
                 'best_sell_exchange': best_sell[0],
@@ -662,7 +669,8 @@ def fetch_ohlcv_data(timeframe: str = "1h", exchange: str = "binance", symbol: s
         for candle in ohlcv:
             candles.append({
                 'timestamp': candle[0],
-                'datetime': datetime.fromtimestamp(candle[0] / 1000).strftime('%Y-%m-%dT%H:%M:%S'),
+                'datetime': datetime.fromtimestamp(candle[0] / 1000, timezone.utc).isoformat(),
+                'is_closed': _is_closed(candle[0], timeframe),
                 'open': candle[1],
                 'high': candle[2],
                 'low': candle[3],
@@ -686,7 +694,7 @@ def fetch_ohlcv_data(timeframe: str = "1h", exchange: str = "binance", symbol: s
                 'period_start': candles[0]['datetime'],
                 'period_end': candles[-1]['datetime'],
                 'current_price': last_price,
-                'price_change': round(price_change, 2),
+                'price_change': price_change,
                 'price_change_percentage': round(price_change_pct, 2),
                 'highest_price': max(high_prices),
                 'lowest_price': min(low_prices),
@@ -775,7 +783,7 @@ def fetch_multiple_timeframes(exchange: str = "binance", symbol: str = "BTC/USDT
                             'volume': latest[5]
                         },
                         'period_analysis': {
-                            'price_change': round(price_change, 2),
+                            'price_change': price_change,
                             'price_change_percentage': round(price_change_pct, 2),
                             'highest': max(high_prices),
                             'lowest': min(low_prices),
@@ -1178,11 +1186,12 @@ def analyze_volume_patterns(exchange: str = "binance", symbol: str = "BTC/USDT",
                 
                 volume_spikes.append({
                     'period': i,
-                    'datetime': datetime.fromtimestamp(candle[0] / 1000).strftime('%Y-%m-%dT%H:%M:%S'),
+                    'datetime': datetime.fromtimestamp(candle[0] / 1000, timezone.utc).isoformat(),
+                    'is_closed': _is_closed(candle[0], timeframe),
                     'volume': volume,
                     'volume_ratio': round(volume / avg_volume, 2),
                     'price': candle[4],
-                    'price_change': round(price_change, 2)
+                    'price_change': price_change
                 })
         
         # Analyze volume trend
@@ -1470,8 +1479,8 @@ def get_market_depth_analysis(exchange: str = "binance", symbol: str = "BTC/USDT
             price_impact[f"{size}_BTC"] = {
                 'buy_impact_pct': round(buy_impact, 3),
                 'sell_impact_pct': round(sell_impact, 3),
-                'avg_buy_price': round(avg_buy_price, 2),
-                'avg_sell_price': round(avg_sell_price, 2)
+                'avg_buy_price': avg_buy_price,
+                'avg_sell_price': avg_sell_price
             }
         
         # Market microstructure indicators
@@ -1492,7 +1501,7 @@ def get_market_depth_analysis(exchange: str = "binance", symbol: str = "BTC/USDT
         return {
             'symbol': symbol,
             'exchange': exchange,
-            'mid_price': round(mid_price, 2),
+            'mid_price': mid_price,
             'order_book_summary': {
                 'total_bid_volume': round(total_bid_volume, 4),
                 'total_ask_volume': round(total_ask_volume, 4),

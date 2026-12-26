@@ -12,6 +12,7 @@ import {
   getPredictionAccuracy,
   getPatterns,
   getLatestDecision,
+  getDecisionMetrics,
 } from "@/lib/db";
 import {
   getPolymarketCryptoSnapshot,
@@ -43,6 +44,7 @@ export default async function DashboardPage() {
   const accuracy = getPredictionAccuracy();
   const patterns = getPatterns();
   const decision = getLatestDecision();
+  const metrics = getDecisionMetrics();
   // Pick the symbol to chart: most recently opened trade, or fall back to BTC.
   const chartSymbol = openTrades[0]?.symbol ?? "BTC";
   const chartTrades = openTrades.map((t) => ({
@@ -134,6 +136,35 @@ export default async function DashboardPage() {
           closed: futuresStats.closed,
         }}
       />
+
+      <section className="rounded-xl border border-border/60 bg-card/50 p-5 space-y-3">
+        <h2 className="text-base font-medium">Paper & shadow results</h2>
+        <p className="text-xs text-muted-foreground">
+          EXECUTE tracks paper fills. WAIT and REJECT track hypothetical setups separately.
+          Mean R uses closed fills only. One R is the planned loss at the original stop.
+        </p>
+        {metrics.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No V2 decisions logged yet. Historical reports remain in the archive.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full whitespace-nowrap text-right text-sm tabular-nums">
+              <thead className="text-xs text-muted-foreground">
+                <tr>{["Decision", "Logged", "Active", "Unfilled", "Evaluated", "Profitable", "Losing", "Mean R", "Brier", "Reported AI cost"].map(label =>
+                  <th key={label} className="px-2 py-2 first:text-left font-normal">{label}</th>)}</tr>
+              </thead>
+              <tbody>{metrics.map(m => (
+                <tr className="border-t border-border/50" key={m.book + m.verdict}>
+                  <th className="text-left px-2 py-3 font-mono text-xs">{m.book} · {m.verdict}</th>
+                  {[m.total, m.active, m.expired, m.evaluated, m.profitable, m.losing,
+                    m.meanR?.toFixed(3), m.brier?.toFixed(3),
+                    m.cost == null ? null : `$${m.cost.toFixed(2)} (${m.costSamples}/${m.total})`]
+                    .map((n,i) => <td className="px-2" key={i}>{n ?? "—"}</td>)}
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       <EquityCurve
         data={equityCurve}

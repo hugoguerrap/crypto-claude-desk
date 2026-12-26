@@ -76,7 +76,7 @@ export function SymbolHistoryChart({
 
     (async () => {
       const {
-        createChart,
+        ColorType, createChart,
         CandlestickSeries,
         HistogramSeries,
         LineStyle,
@@ -89,7 +89,7 @@ export function SymbolHistoryChart({
         width: host.clientWidth,
         height: host.clientHeight,
         layout: {
-          background: { color: "transparent" } as unknown as { type: string; color: string },
+          background: { type: ColorType.Solid, color: "transparent" },
           textColor: "#a3a3a3",
           fontFamily: '"Geist", system-ui, sans-serif',
           fontSize: 11,
@@ -115,7 +115,10 @@ export function SymbolHistoryChart({
       });
       chartRef = chart;
 
+      const lastPrice = candles[candles.length - 1].close;
+      const precision = lastPrice > 0 ? Math.min(16, Math.max(2, 5 - Math.floor(Math.log10(lastPrice)))) : 2;
       const candleSeries = chart.addSeries(CandlestickSeries, {
+        priceFormat: { type: "price", precision, minMove: 10 ** -precision },
         upColor: "#10b981",
         downColor: "#f43f5e",
         wickUpColor: "#10b981",

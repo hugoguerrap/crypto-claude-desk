@@ -482,7 +482,7 @@ class TestGenerateTradingSignals:
 
 class TestBacktestStrategy:
     def test_rsi_backtest(self):
-        with _patch_fetch():
+        with patch("crypto_technical_analysis.safe_fetch_ohlcv_data", return_value=_make_df(n=230)):
             from crypto_technical_analysis import backtest_strategy
             result = call_tool(backtest_strategy, "BTC", "rsi_oversold", "3m")
         assert "total_return_pct" in result
@@ -490,13 +490,13 @@ class TestBacktestStrategy:
         assert "max_drawdown_pct" in result
 
     def test_macd_backtest(self):
-        with _patch_fetch():
+        with patch("crypto_technical_analysis.safe_fetch_ohlcv_data", return_value=_make_df(n=230)):
             from crypto_technical_analysis import backtest_strategy
             result = call_tool(backtest_strategy, "BTC", "macd_crossover", "3m")
         assert "total_trades" in result
 
     def test_ma_backtest(self):
-        with _patch_fetch():
+        with patch("crypto_technical_analysis.safe_fetch_ohlcv_data", return_value=_make_df(n=230)):
             from crypto_technical_analysis import backtest_strategy
             result = call_tool(backtest_strategy, "BTC", "ma_crossover", "3m")
         assert "buy_hold_return_pct" in result
@@ -508,7 +508,7 @@ class TestBacktestStrategy:
         assert "error" in result
 
     def test_initial_capital(self):
-        with _patch_fetch():
+        with patch("crypto_technical_analysis.safe_fetch_ohlcv_data", return_value=_make_df(n=230)):
             from crypto_technical_analysis import backtest_strategy
             result = call_tool(backtest_strategy, "BTC", "rsi_oversold", "3m", 50000)
         assert result["initial_capital"] == 50000

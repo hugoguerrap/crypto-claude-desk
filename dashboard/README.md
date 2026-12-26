@@ -2,6 +2,8 @@
 
 Modern dashboard for the multi-agent trading system. Reads directly from the local SQLite database (`../data/db/learning.db`) and the markdown reports in `../data/reports/`.
 
+V2 reads the project ledger or `$CRYPTO_DB_DIR/learning.db`. Automatic plugin-cache syncing is disabled. To run just the dashboard without the terminal server, use `npm run dev:next`.
+
 ## Stack
 
 - Next.js 16 (App Router, Server Components, Turbopack)
@@ -36,6 +38,7 @@ The `/console` page connects to a local PTY server (`server/pty-server.mjs`, por
 | Recent trades (with expandable reasoning) | `trades` table, last 25 |
 | Patterns | `patterns` table |
 | Predictions panel | `predictions` table + accuracy split |
+| Paper and shadow results | `decisions` grouped by book and verdict |
 | Latest Decision | most recent `decision.md` under `data/reports/` |
 
 ## Migration path to public hosting (when ready)

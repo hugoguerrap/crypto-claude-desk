@@ -2,22 +2,24 @@
 """
 Crypto Technical Analysis MCP Server - CCXT Version
 Advanced cryptocurrency technical analysis and indicators.
-14 specialized tools with CCXT data - no API keys required.
+15 specialized tools with CCXT data - no API keys required.
 """
 
 import json
 import logging
 import math
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
-import requests
 import numpy as np
 import pandas as pd
 import ccxt
 from fastmcp import FastMCP
 
 from indicators import swing_points, warmup_bars, wilder_rsi
-from validators import validate_symbol, validate_positive_int
+from closed_bars import closed_frame
+import research
+import paper_engine as engine
+from indicators import wilder_adx, wilder_smooth
 
 # Initialize FastMCP server
 
@@ -53,120 +55,52 @@ EXCHANGES = {
     'kucoin': ccxt.kucoin()
 }
 
-# Fallback data sources
-DATA_SOURCES = {
-    'coingecko': 'https://api.coingecko.com/api/v3/coins/{}/ohlc?vs_currency=usd&days={}',
-}
+PERPS = ccxt.binanceusdm()
+
 
 def safe_fetch_ohlcv_data(symbol: str, days: int = 100, timeframe: str = '1d') -> Optional[pd.DataFrame]:
-    """Fetch OHLCV data using CCXT exchanges with CoinGecko fallback"""
-    try:
-        # First try CCXT exchanges
-        symbol_ccxt = f"{symbol.upper()}/USDT"
-        
-        for exchange_name, exchange in EXCHANGES.items():
-            try:
-                logger.info(f"Trying {exchange_name} for {symbol_ccxt}")
-                
-                # Calculate since timestamp (days ago)
-                since = int((datetime.now() - timedelta(days=days)).timestamp() * 1000)
-                
-                # Fetch OHLCV data
-                ohlcv = exchange.fetch_ohlcv(symbol_ccxt, timeframe, since=since, limit=days)
-                
-                if ohlcv and len(ohlcv) > 10:
-                    # Convert to DataFrame
-                    df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-                    df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-                    
-                    # Ensure all numeric columns are float
-                    for col in ['open', 'high', 'low', 'close', 'volume']:
-                        df[col] = pd.to_numeric(df[col], errors='coerce')
-                    
-                    # Remove any NaN rows
-                    df = df.dropna()
-                    
-                    if len(df) >= 10:
-                        logger.info(f"Successfully fetched {len(df)} candles from {exchange_name}")
-                        return df
-                        
-            except Exception as e:
-                logger.warning(f"Failed to fetch from {exchange_name}: {str(e)}")
-                continue
-        
-        # Fallback to CoinGecko if CCXT fails
-        logger.info("CCXT failed, trying CoinGecko fallback")
-        return fetch_coingecko_fallback(symbol, days)
-        
-    except Exception as e:
-        logger.error(f"Error in safe_fetch_ohlcv_data: {str(e)}")
-        return None
-
-def fetch_coingecko_fallback(symbol: str, days: int) -> Optional[pd.DataFrame]:
-    """Fallback to CoinGecko for OHLCV data"""
-    try:
-        # CoinGecko format: BTC -> bitcoin
-        coin_map = {
-            'BTC': 'bitcoin', 'ETH': 'ethereum', 'ADA': 'cardano',
-            'SOL': 'solana', 'DOT': 'polkadot', 'LINK': 'chainlink',
-            'MATIC': 'matic-network', 'DOGE': 'dogecoin', 'AVAX': 'avalanche-2',
-            'ATOM': 'cosmos', 'XRP': 'ripple', 'LTC': 'litecoin'
-        }
-        coin_id = coin_map.get(symbol.upper(), symbol.lower())
-        url = DATA_SOURCES['coingecko'].format(coin_id, min(days, 180))
-        
-        response = requests.get(url, timeout=15)
-        if response.status_code == 200:
-            data = response.json()
-            if data and len(data) > 0:
-                # CoinGecko returns [timestamp, open, high, low, close]
-                df = pd.DataFrame(data, columns=['timestamp', 'open', 'high', 'low', 'close'])
-                df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-                df['volume'] = 1000000  # Default volume for calculations
-                df = df.sort_values('timestamp').reset_index(drop=True)
-                
-                # Ensure all numeric columns are float
-                for col in ['open', 'high', 'low', 'close', 'volume']:
-                    df[col] = pd.to_numeric(df[col], errors='coerce')
-                
-                # Remove any NaN rows
-                df = df.dropna()
-                
-                if len(df) > 10:
-                    return df
-                    
-        # Final fallback to simple price data
-        url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart?vs_currency=usd&days={days}"
-        response = requests.get(url, timeout=15)
-        
-        if response.status_code == 200:
-            data = response.json()
-            if 'prices' in data and len(data['prices']) > 0:
-                prices = data['prices']
-                volumes = data.get('total_volumes', [[p[0], 1000000] for p in prices])
-                
-                df = pd.DataFrame(prices, columns=['timestamp', 'close'])
-                df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-                df['volume'] = [v[1] if len(v) > 1 else 1000000 for v in volumes[:len(df)]]
-                
-                # Create OHLC from close prices (approximation)
-                df['open'] = df['close'].shift(1).fillna(df['close'])
-                df['high'] = df[['open', 'close']].max(axis=1) * 1.001  # Small variation
-                df['low'] = df[['open', 'close']].min(axis=1) * 0.999   # Small variation
-                
-                # Ensure all numeric columns are float
-                for col in ['open', 'high', 'low', 'close', 'volume']:
-                    df[col] = pd.to_numeric(df[col], errors='coerce')
-                
-                df = df.dropna()
-                
-                if len(df) > 10:
-                    return df
-                    
-    except Exception as e:
-        logger.error(f"CoinGecko fallback failed: {str(e)}")
-        
+    """Closed bars only. Never substitute fabricated OHLC or volume."""
+    pair = engine.pair(symbol)
+    for name, exchange in EXCHANGES.items():
+        try:
+            frame = closed_frame(exchange, pair, timeframe, days)
+            if len(frame) >= min(days, 11):
+                return frame
+        except Exception as exc:
+            logger.warning("Missing %s %s bars on %s: %s", pair, timeframe, name, exc)
     return None
+
+
+@mcp.tool()
+def screen_market(symbol: str = "BTC", book: str = "futures") -> dict:
+    """Shared Binance snapshot. Test 1.2 ATR eligibility separately from mandatory rules."""
+    try:
+        policy = engine.POLICIES[book]
+        spot = book == "spot"
+        pair = engine.pair(symbol) + ("" if spot else ":USDT")
+        venue = EXCHANGES["binance"] if spot else PERPS
+        frame = closed_frame(venue, pair, "1d" if spot else "4h", 150)
+        if len(frame) < 50:
+            return {"error": "Insufficient closed bars"}
+        prev = frame.close.shift()
+        tr = pd.concat([frame.high-frame.low, (frame.high-prev).abs(),
+                        (frame.low-prev).abs()], axis=1).max(axis=1)
+        atr = float(wilder_smooth(tr, 14).iloc[-1])
+        last = float(frame.close.iloc[-1])
+        adx = float(wilder_adx(frame).adx.iloc[-1])
+        engine.positive(atr, last)
+        if not math.isfinite(adx):
+            return {"error": "Unreliable trend data"}
+        tick = float(venue.market(pair)["precision"]["price"])
+        engine.positive(tick)
+        regime = "range" if adx < 25 else ("uptrend" if last > frame.close.tail(50).mean() else "downtrend")
+        return {**frame.attrs, "book": book, "close": last, "tick_size": tick,
+                "atr_pct": 100*atr/last, "adx": adx, "regime": regime,
+                "atr_setup_eligible": 1.2*atr/last <= policy.max_stop,
+                "policy": vars(policy), "policy_version": engine.VERSION}
+    except Exception as exc:
+        return {"error": str(exc)}
+
 
 @mcp.tool()
 def calculate_rsi(symbol: str = "BTC", period: int = 14, days: int = 100) -> Dict[str, Any]:
@@ -289,9 +223,9 @@ def calculate_macd(symbol: str = "BTC", fast: int = 12, slow: int = 26, signal: 
         
         return {
             "symbol": symbol,
-            "macd_line": round(current_macd, 6),
-            "signal_line": round(current_signal, 6),
-            "histogram": round(current_histogram, 6),
+            "macd_line": current_macd,
+            "signal_line": current_signal,
+            "histogram": current_histogram,
             "macd_signal": macd_signal,
             "crossover_signal": crossover_signal,
             "parameters": {"fast": fast, "slow": slow, "signal": signal},
@@ -341,7 +275,7 @@ def calculate_bollinger_bands(symbol: str = "BTC", period: int = 20, std_dev: fl
         
         # Calculate position within bands (0-100%)
         band_width = current_upper - current_lower
-        position_in_bands = ((current_price - current_lower) / band_width) * 100
+        position_in_bands = ((current_price - current_lower) / band_width) * 100 if band_width else 50
         
         # Calculate band width percentage
         band_width_pct = (band_width / current_middle) * 100
@@ -362,11 +296,11 @@ def calculate_bollinger_bands(symbol: str = "BTC", period: int = 20, std_dev: fl
         return {
             "symbol": symbol,
             "current_price": current_price,
-            "upper_band": round(current_upper, 2),
-            "middle_band": round(current_middle, 2),
-            "lower_band": round(current_lower, 2),
+            "upper_band": current_upper,
+            "middle_band": current_middle,
+            "lower_band": current_lower,
             "position_in_bands": round(position_in_bands, 1),
-            "band_width": round(band_width, 2),
+            "band_width": band_width,
             "volatility_pct": round(band_width_pct, 2),
             "bb_signal": bb_signal,
             "parameters": {"period": period, "std_dev": std_dev},
@@ -492,8 +426,8 @@ def detect_chart_patterns(symbol: str = "BTC", days: int = 60) -> Dict[str, Any]
             "total_patterns": len(patterns_detected),
             "current_price": current_price,
             "key_levels": {
-                "support": round(float(support_level), 2),
-                "resistance": round(float(resistance_level), 2),
+                "support": float(support_level),
+                "resistance": float(resistance_level),
                 "price_position": price_position
             },
             "analysis_period_days": days,
@@ -547,7 +481,7 @@ def calculate_moving_averages(symbol: str = "BTC", periods: List[int] = None, da
                         ma_trend = "FALLING"
                 
                 ma_results[f"MA{period}"] = {
-                    "value": round(current_ma, 2),
+                    "value": current_ma,
                     "trend": ma_trend,
                     "price_above": current_price > current_ma,
                     "distance_pct": round((current_price - current_ma) / current_ma * 100, 2)
@@ -645,7 +579,7 @@ def get_support_resistance(symbol: str = "BTC", days: int = 90) -> Dict[str, Any
                     # Avoid duplicates
                     if not any(abs(level['price'] - avg_price) / avg_price < tolerance/2 for level in levels):
                         levels.append({
-                            'price': round(avg_price, 2),
+                            'price': avg_price,
                             'strength': strength,
                             'touches': len(similar_prices)
                         })
@@ -659,7 +593,7 @@ def get_support_resistance(symbol: str = "BTC", days: int = 90) -> Dict[str, Any
         # Closest level on each side. Swings touched only once count too, so a
         # near one is not skipped in favour of a distant cluster.
         candidates = levels + [
-            {'price': round(p, 2), 'strength': 1, 'touches': 1}
+            {'price': p, 'strength': 1, 'touches': 1}
             for p in pivot_prices
             if not any(abs(level['price'] - p) / p < 0.02 for level in levels)
         ]
@@ -734,7 +668,7 @@ def calculate_fibonacci_levels(symbol: str = "BTC", trend: str = "up", days: int
                 level = swing_low + (price_range * ratio)
                 
             fib_levels[f"Fib_{ratio}"] = {
-                "level": round(level, 2),
+                "level": level,
                 "ratio": ratio,
                 "distance_pct": round(abs(current_price - level) / current_price * 100, 2)
             }
@@ -765,8 +699,8 @@ def calculate_fibonacci_levels(symbol: str = "BTC", trend: str = "up", days: int
             "symbol": symbol,
             "current_price": current_price,
             "trend_direction": trend.upper(),
-            "swing_high": round(swing_high, 2),
-            "swing_low": round(swing_low, 2),
+            "swing_high": swing_high,
+            "swing_low": swing_low,
             "fibonacci_levels": fib_levels,
             "closest_level": closest_level,
             "current_position": current_position,
@@ -965,9 +899,9 @@ def analyze_volume_profile(symbol: str = "BTC", days: int = 30) -> Dict[str, Any
             
             if bin_volume > 0:
                 volume_profile.append({
-                    "price_low": round(bin_low, 2),
-                    "price_high": round(bin_high, 2),
-                    "price_mid": round((bin_low + bin_high) / 2, 2),
+                    "price_low": bin_low,
+                    "price_high": bin_high,
+                    "price_mid": (bin_low + bin_high) / 2,
                     "volume": round(bin_volume, 2),
                     "percentage": 0  # Will calculate after
                 })
@@ -1157,7 +1091,7 @@ def detect_trend_reversals(symbol: str = "BTC", days: int = 60) -> Dict[str, Any
             "confidence_score": confidence_score,
             "reversal_probability": reversal_probability,
             "likely_direction": likely_direction,
-            "current_price": round(float(close_prices.iloc[-1]), 2),
+            "current_price": float(close_prices.iloc[-1]),
             "analysis_timestamp": datetime.now().isoformat()
         }
         
@@ -1258,7 +1192,7 @@ def calculate_volatility(symbol: str = "BTC", period: int = 30, days: int = 100)
             "volatility_trend": vol_trend,
             "volatility_percentile": round(vol_percentile, 1),
             "atr": {
-                "value": round(current_atr, 2),
+                "value": current_atr,
                 "percentage": round(atr_pct, 2)
             },
             "breakout_signal": breakout_signal,
@@ -1394,20 +1328,22 @@ def get_correlation_analysis(symbols_list: List[str] = None, days: int = 60) -> 
         return {"error": f"Correlation analysis failed: {str(e)}", "error_type": type(e).__name__}
 
 @mcp.tool()
-def generate_trading_signals(symbol: str = "BTC", strategy: str = "combined", days: int = 100) -> Dict[str, Any]:
+def generate_trading_signals(symbol: str = "BTC", strategy: str = "combined", days: int = 100, book: str = "spot") -> Dict[str, Any]:
     """
     Generate trading signals based on technical analysis
     
     Args:
         symbol: Cryptocurrency symbol
         strategy: Strategy type ('rsi', 'macd', 'ma', 'combined')
-        days: Historical data days
+        days: Requested closed bars
+        book: spot daily or futures 4h
         
     Returns:
         Trading signals with entry/exit recommendations
     """
     try:
-        df = safe_fetch_ohlcv_data(symbol, warmup_bars(14, days))
+        df = (safe_fetch_ohlcv_data(symbol, warmup_bars(14, days)) if book == "spot"
+              else closed_frame(PERPS, engine.pair(symbol) + ":USDT", "4h", warmup_bars(14, days)))
         if df is None or len(df) < 50:
             return {"error": f"Insufficient data for {symbol}. Need at least 50 data points."}
             
@@ -1556,18 +1492,20 @@ def generate_trading_signals(symbol: str = "BTC", strategy: str = "combined", da
         else:
             overall_signal = "HOLD"
         
-        # Risk management suggestions
+        # Illustrative levels only. The ledger rechecks tick size and net R/R.
+        policy = engine.POLICIES[book]
         risk_management = {
-            "stop_loss_pct": 5.0,  # 5% stop loss
-            "take_profit_pct": 10.0,  # 10% take profit
-            "position_size_pct": 2.0  # 2% of portfolio
+            "book": book, "illustrative_only": True,
+            "stop_loss_pct": 10 if book == "spot" else 3,
+            "take_profit_pct": 35 if book == "spot" else 8,
+            "max_position_size_pct": policy.per_position * 100,
         }
-        
+
         if overall_signal in ["STRONG_BUY", "BUY"]:
             entry_price = current_price
             stop_loss = entry_price * (1 - risk_management["stop_loss_pct"] / 100)
             take_profit = entry_price * (1 + risk_management["take_profit_pct"] / 100)
-        elif overall_signal in ["STRONG_SELL", "SELL"]:
+        elif book == "futures" and overall_signal in ["STRONG_SELL", "SELL"]:
             entry_price = current_price
             stop_loss = entry_price * (1 + risk_management["stop_loss_pct"] / 100)
             take_profit = entry_price * (1 - risk_management["take_profit_pct"] / 100)
@@ -1578,13 +1516,14 @@ def generate_trading_signals(symbol: str = "BTC", strategy: str = "combined", da
             "symbol": symbol,
             "strategy": strategy,
             "current_price": current_price,
+            **df.attrs,
             "overall_signal": overall_signal,
             "signal_strength": signal_strength,
             "individual_signals": signals,
             "entry_recommendations": {
-                "entry_price": round(entry_price, 2) if entry_price else None,
-                "stop_loss": round(stop_loss, 2) if stop_loss else None,
-                "take_profit": round(take_profit, 2) if take_profit else None
+                "entry_price": entry_price if entry_price else None,
+                "stop_loss": stop_loss if stop_loss else None,
+                "take_profit": take_profit if take_profit else None
             },
             "risk_management": risk_management,
             "analysis_timestamp": datetime.now().isoformat()
@@ -1595,208 +1534,31 @@ def generate_trading_signals(symbol: str = "BTC", strategy: str = "combined", da
         return {"error": f"Trading signal generation failed: {str(e)}", "error_type": type(e).__name__}
 
 @mcp.tool()
-def backtest_strategy(symbol: str = "BTC", strategy: str = "rsi_oversold", period: str = "3m", initial_capital: float = 10000) -> Dict[str, Any]:
-    """
-    Backtest a simple trading strategy
-    
-    Args:
-        symbol: Cryptocurrency symbol
-        strategy: Strategy to backtest ('rsi_oversold', 'macd_crossover', 'ma_crossover')
-        period: Backtest period ('1m', '3m', '6m', '1y')
-        initial_capital: Initial capital in USD
-        
-    Returns:
-        Backtesting results with performance metrics
-    """
+def backtest_strategy(symbol: str = "BTC", strategy: str = "rsi_oversold",
+                      period: str = "3m", initial_capital: float = 10000,
+                      book: str = "spot", daily_funding_bps: float = 0,
+                      walk_forward: bool = False) -> Dict[str, Any]:
+    """Daily RSI, MACD or MA baseline. Period 1m/3m/6m/1y. Walk-forward selects
+    among all three and cash using 90 prior bars per 30-bar test. Futures use a
+    constant daily funding assumption (positive long pays), 1x notional."""
     try:
-        # Convert period to days
-        period_days = {
-            "1m": 30,
-            "3m": 90,
-            "6m": 180,
-            "1y": 365
-        }.get(period, 90)
-        
-        df = safe_fetch_ohlcv_data(symbol, period_days)
-        if df is None or len(df) < 50:
-            return {"error": f"Insufficient data for {symbol}. Need at least 50 data points."}
-            
-        close_prices = df['close'].astype(float)
-        
-        # Each RSI value uses only candles up to its own, so there is no lookahead
-        rsi_series = wilder_rsi(close_prices, 14)
-        
-        # Initialize backtest variables
-        capital = initial_capital
-        position = 0  # 0 = no position, 1 = long
-        entry_price = 0
-        trades = []
-        portfolio_values = [initial_capital]
-        
-        # Strategy implementation
-        for i in range(50, len(close_prices)):  # Start after enough data for indicators
-            current_price = float(close_prices.iloc[i])
-            
-            # RSI Oversold Strategy
-            if strategy == "rsi_oversold":
-                rsi = rsi_series.iloc[i]
-                
-                if not np.isnan(rsi):
-                    # Buy signal: RSI < 30 and no position
-                    if rsi < 30 and position == 0:
-                        position = 1
-                        entry_price = current_price
-                        shares = capital / current_price
-                        
-                    # Sell signal: RSI > 70 and have position
-                    elif rsi > 70 and position == 1:
-                        exit_price = current_price
-                        capital = shares * exit_price
-                        
-                        # Record trade
-                        trades.append({
-                            "entry_price": round(entry_price, 2),
-                            "exit_price": round(exit_price, 2),
-                            "return_pct": round((exit_price - entry_price) / entry_price * 100, 2),
-                            "profit_loss": round((exit_price - entry_price) * shares, 2)
-                        })
-                        
-                        position = 0
-                        shares = 0
-            
-            # MACD Crossover Strategy
-            elif strategy == "macd_crossover":
-                if i >= 26:  # Need enough data for MACD
-                    prices_slice = close_prices.iloc[i-26:i+1]
-                    ema_12 = prices_slice.ewm(span=12).mean()
-                    ema_26 = prices_slice.ewm(span=26).mean()
-                    macd_line = ema_12 - ema_26
-                    signal_line = macd_line.ewm(span=9).mean()
-                    
-                    if len(macd_line) >= 2 and len(signal_line) >= 2:
-                        # Buy signal: MACD crosses above signal line
-                        if (macd_line.iloc[-2] <= signal_line.iloc[-2] and 
-                            macd_line.iloc[-1] > signal_line.iloc[-1] and 
-                            position == 0):
-                            position = 1
-                            entry_price = current_price
-                            shares = capital / current_price
-                            
-                        # Sell signal: MACD crosses below signal line
-                        elif (macd_line.iloc[-2] >= signal_line.iloc[-2] and 
-                              macd_line.iloc[-1] < signal_line.iloc[-1] and 
-                              position == 1):
-                            exit_price = current_price
-                            capital = shares * exit_price
-                            
-                            trades.append({
-                                "entry_price": round(entry_price, 2),
-                                "exit_price": round(exit_price, 2),
-                                "return_pct": round((exit_price - entry_price) / entry_price * 100, 2),
-                                "profit_loss": round((exit_price - entry_price) * shares, 2)
-                            })
-                            
-                            position = 0
-                            shares = 0
-            
-            # Moving Average Crossover Strategy
-            elif strategy == "ma_crossover":
-                if i >= 50:  # Need enough data for both MAs
-                    ma_20 = close_prices.iloc[i-19:i+1].mean()
-                    ma_50 = close_prices.iloc[i-49:i+1].mean()
-                    prev_ma_20 = close_prices.iloc[i-20:i].mean()
-                    prev_ma_50 = close_prices.iloc[i-50:i].mean()
-                    
-                    # Buy signal: MA20 crosses above MA50
-                    if prev_ma_20 <= prev_ma_50 and ma_20 > ma_50 and position == 0:
-                        position = 1
-                        entry_price = current_price
-                        shares = capital / current_price
-                        
-                    # Sell signal: MA20 crosses below MA50
-                    elif prev_ma_20 >= prev_ma_50 and ma_20 < ma_50 and position == 1:
-                        exit_price = current_price
-                        capital = shares * exit_price
-                        
-                        trades.append({
-                            "entry_price": round(entry_price, 2),
-                            "exit_price": round(exit_price, 2),
-                            "return_pct": round((exit_price - entry_price) / entry_price * 100, 2),
-                            "profit_loss": round((exit_price - entry_price) * shares, 2)
-                        })
-                        
-                        position = 0
-                        shares = 0
-            
-            # Calculate current portfolio value
-            if position == 1:
-                current_value = shares * current_price
-            else:
-                current_value = capital
-                
-            portfolio_values.append(current_value)
-        
-        # Close any open position at the end
-        if position == 1:
-            final_price = float(close_prices.iloc[-1])
-            capital = shares * final_price
-            
-            trades.append({
-                "entry_price": round(entry_price, 2),
-                "exit_price": round(final_price, 2),
-                "return_pct": round((final_price - entry_price) / entry_price * 100, 2),
-                "profit_loss": round((final_price - entry_price) * shares, 2)
-            })
-        
-        # Calculate performance metrics
-        final_value = portfolio_values[-1]
-        total_return = (final_value - initial_capital) / initial_capital * 100
-        
-        if trades:
-            winning_trades = [t for t in trades if t["return_pct"] > 0]
-            losing_trades = [t for t in trades if t["return_pct"] <= 0]
-            
-            win_rate = len(winning_trades) / len(trades) * 100
-            avg_win = np.mean([t["return_pct"] for t in winning_trades]) if winning_trades else 0
-            avg_loss = np.mean([t["return_pct"] for t in losing_trades]) if losing_trades else 0
-            
-            # Calculate max drawdown
-            peak = initial_capital
-            max_drawdown = 0
-            for value in portfolio_values:
-                if value > peak:
-                    peak = value
-                drawdown = (peak - value) / peak * 100
-                max_drawdown = max(max_drawdown, drawdown)
+        days = {"1m": 30, "3m": 90, "6m": 180, "1y": 365}[period]
+        limit = days + (230 if walk_forward else 140)
+        if book == "spot":
+            df = safe_fetch_ohlcv_data(symbol, limit)
         else:
-            win_rate = avg_win = avg_loss = max_drawdown = 0
-        
-        # Buy and hold comparison
-        buy_hold_return = (float(close_prices.iloc[-1]) - float(close_prices.iloc[49])) / float(close_prices.iloc[49]) * 100
-        
-        return {
-            "symbol": symbol,
-            "strategy": strategy,
-            "period": period,
-            "initial_capital": initial_capital,
-            "final_value": round(final_value, 2),
-            "total_return_pct": round(total_return, 2),
-            "buy_hold_return_pct": round(buy_hold_return, 2),
-            "outperformance_pct": round(total_return - buy_hold_return, 2),
-            "total_trades": len(trades),
-            "winning_trades": len([t for t in trades if t["return_pct"] > 0]),
-            "losing_trades": len([t for t in trades if t["return_pct"] <= 0]),
-            "win_rate_pct": round(win_rate, 1),
-            "average_win_pct": round(avg_win, 2),
-            "average_loss_pct": round(avg_loss, 2),
-            "max_drawdown_pct": round(max_drawdown, 2),
-            "trades_sample": trades[:5],  # First 5 trades as sample
-            "analysis_timestamp": datetime.now().isoformat()
-        }
-        
-    except Exception as e:
-        logger.exception("Backtesting failed")
-        return {"error": f"Backtesting failed: {str(e)}", "error_type": type(e).__name__}
+            df = closed_frame(PERPS, engine.pair(symbol) + ":USDT", "1d", limit)
+        if df is None or len(df) < days + 50:
+            return {"error": "Insufficient closed history including warmup"}
+        result = research.evaluate(df, strategy, days, initial_capital, book,
+                                   daily_funding_bps, walk_forward)
+        return {**result, **df.attrs, "symbol": symbol, "book": book, "period": period,
+                "strategy": "walk_forward" if walk_forward else strategy,
+                "daily_funding_bps": daily_funding_bps, "slippage_bps": engine.SLIPPAGE_BPS,
+                "fee_bps": engine.POLICIES[book].fee_bps}
+    except Exception as exc:
+        return {"error": str(exc)}
+
 
 # Health check endpoint
 @mcp.custom_route("/health", methods=["GET"])

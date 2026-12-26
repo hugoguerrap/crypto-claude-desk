@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "predev": "bash ../bin/sync-plugin-db.sh || true",
+    "test:reports": "node --experimental-strip-types --test tests/reports.mjs",
     "dev": "concurrently -n next,pty -c blue,magenta \"next dev\" \"node server/pty-server.mjs\"",
     "dev:next": "next dev",
     "dev:pty": "node server/pty-server.mjs",

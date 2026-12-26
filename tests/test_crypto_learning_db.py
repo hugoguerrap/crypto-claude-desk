@@ -25,6 +25,22 @@ os.environ["CRYPTO_DB_DIR"] = _tmpdir
 import crypto_learning_db as db  # noqa: E402
 
 
+def setUpModule():
+    # Never unlink the workspace ledger, even if another suite imported db first.
+    db.DB_DIR = Path(_tmpdir)
+    db.DB_PATH = db.DB_DIR / "learning.db"
+
+
+def open_fixture(**kwargs):
+    """Existing CRUD tests need valid V2 paper tickets."""
+    entry = kwargs["entry_price"]
+    spot = kwargs["portfolio_type"] == "spot"
+    direction = 1 if kwargs["side"] == "long" else -1
+    kwargs.setdefault("stop_loss", round(entry * (1 - direction * (.1 if spot else .03)), 2))
+    kwargs.setdefault("take_profit", round(entry * (1 + direction * (.35 if spot else .08)), 2))
+    return db._record_trade(tick_size=.01, **kwargs)
+
+
 class TestSchemaInit(TestCase):
     """Test database initialization and schema creation."""
 
@@ -44,7 +60,7 @@ class TestSchemaInit(TestCase):
         ]
         conn.close()
         expected = [
-            "patterns", "portfolio_state",
+            "decisions", "patterns", "portfolio_state",
             "predictions", "summaries",
             "trade_modifications", "trades",
         ]
@@ -77,7 +93,7 @@ class TestTrades(TestCase):
             db.DB_PATH.unlink()
 
     def test_record_trade(self):
-        result = db._record_trade(
+        result = open_fixture(
             trade_id="trade_001",
             symbol="BTC/USDT",
             side="long",
@@ -97,7 +113,7 @@ class TestTrades(TestCase):
         self.assertEqual(result["trade_id"], "trade_001")
 
     def test_record_trade_deducts_balance(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
@@ -106,7 +122,7 @@ class TestTrades(TestCase):
         self.assertEqual(state["portfolio"]["spot_balance"], 10000)
 
     def test_record_trade_spot_deducts_spot(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_002", symbol="ETH/USDT", side="long",
             portfolio_type="spot", entry_price=3000, usd_amount=500,
         )
@@ -114,7 +130,7 @@ class TestTrades(TestCase):
         self.assertEqual(state["portfolio"]["spot_balance"], 9500)
 
     def test_close_trade_long_win(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
             leverage=3,
@@ -125,10 +141,11 @@ class TestTrades(TestCase):
         self.assertGreater(result["pnl_usd"], 0)
         # PnL = 1000 * (((100000 - 97000) / 97000) * 100 * 3) / 100
         expected_pnl = 1000 * (((100000 - 97000) / 97000) * 100 * 3) / 100
+        expected_pnl -= 3000 * (1 + 100000 / 97000) * .0005
         self.assertAlmostEqual(result["pnl_usd"], round(expected_pnl, 2), places=1)
 
     def test_close_trade_long_loss(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
             leverage=3,
@@ -138,7 +155,7 @@ class TestTrades(TestCase):
         self.assertLess(result["pnl_usd"], 0)
 
     def test_close_trade_short_win(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="short",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
             leverage=2,
@@ -148,7 +165,7 @@ class TestTrades(TestCase):
         self.assertGreater(result["pnl_usd"], 0)
 
     def test_close_trade_updates_portfolio(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
             leverage=3,
@@ -166,12 +183,12 @@ class TestTrades(TestCase):
         self.assertEqual(result["status"], "error")
 
     def test_query_trades_all(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
-        db._record_trade(
-            trade_id="trade_002", symbol="ETH/USDT", side="short",
+        open_fixture(
+            trade_id="trade_002", symbol="ETH/USDT", side="long",
             portfolio_type="spot", entry_price=3000, usd_amount=500,
         )
         result = db._query_trades()
@@ -179,12 +196,12 @@ class TestTrades(TestCase):
         self.assertEqual(len(result["trades"]), 2)
 
     def test_query_trades_filter_symbol(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
-        db._record_trade(
-            trade_id="trade_002", symbol="ETH/USDT", side="short",
+        open_fixture(
+            trade_id="trade_002", symbol="ETH/USDT", side="long",
             portfolio_type="spot", entry_price=3000, usd_amount=500,
         )
         result = db._query_trades(symbol="BTC/USDT")
@@ -192,12 +209,12 @@ class TestTrades(TestCase):
         self.assertEqual(result["trades"][0]["symbol"], "BTC/USDT")
 
     def test_query_trades_filter_status(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
         db._close_trade("trade_001", exit_price=100000)
-        db._record_trade(
+        open_fixture(
             trade_id="trade_002", symbol="ETH/USDT", side="long",
             portfolio_type="spot", entry_price=3000, usd_amount=500,
         )
@@ -208,27 +225,28 @@ class TestTrades(TestCase):
 
     def test_query_trades_limit_offset(self):
         for i in range(5):
-            db._record_trade(
+            open_fixture(
                 trade_id=f"trade_{i:03d}", symbol="BTC/USDT", side="long",
                 portfolio_type="futures", entry_price=97000, usd_amount=100,
             )
+            db._close_trade(f"trade_{i:03d}", 98000)
         result = db._query_trades(limit=2, offset=0)
         self.assertEqual(len(result["trades"]), 2)
         self.assertEqual(result["total"], 5)
 
     def test_duplicate_trade_id_fails(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
-        result = db._record_trade(
+        result = open_fixture(
             trade_id="trade_001", symbol="ETH/USDT", side="long",
             portfolio_type="spot", entry_price=3000, usd_amount=500,
         )
         self.assertEqual(result["status"], "error")
 
     def test_get_portfolio_state_shows_open_trades(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
@@ -244,7 +262,7 @@ class TestPredictions(TestCase):
     def setUp(self):
         if db.DB_PATH.exists():
             db.DB_PATH.unlink()
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
@@ -447,7 +465,7 @@ class TestSummaries(TestCase):
 
     def test_generate_summary_with_data(self):
         # Create and close a trade in Feb 2026
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
             leverage=3, strategy_type="swing",
@@ -481,7 +499,7 @@ class TestTradeStats(TestCase):
             db.DB_PATH.unlink()
 
     def _create_and_close(self, trade_id, symbol, entry, exit_price, strategy="swing"):
-        db._record_trade(
+        open_fixture(
             trade_id=trade_id, symbol=symbol, side="long",
             portfolio_type="futures", entry_price=entry, usd_amount=500,
             leverage=2, strategy_type=strategy,
@@ -642,7 +660,7 @@ class TestDbStats(TestCase):
             db.DB_PATH.unlink()
 
     def test_db_stats(self):
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
@@ -664,7 +682,7 @@ class TestContextWindowScaling(TestCase):
     def test_query_returns_bounded_results(self):
         """Even with 500 trades, queries return only the requested limit."""
         for i in range(500):
-            db._record_trade(
+            open_fixture(
                 trade_id=f"trade_{i:04d}",
                 symbol="BTC/USDT" if i % 2 == 0 else "ETH/USDT",
                 side="long",
@@ -673,6 +691,8 @@ class TestContextWindowScaling(TestCase):
                 usd_amount=10,
                 strategy_type="swing" if i % 3 == 0 else "scalp",
             )
+
+            db._close_trade(f"trade_{i:04d}", 98000)
 
         # Default limit is 20
         result = db._query_trades()
@@ -691,7 +711,7 @@ class TestContextWindowScaling(TestCase):
     def test_portfolio_state_constant_size(self):
         """Portfolio state should be O(1) regardless of trade count, plus open trades only."""
         for i in range(100):
-            db._record_trade(
+            open_fixture(
                 trade_id=f"trade_{i:04d}", symbol="BTC/USDT", side="long",
                 portfolio_type="futures", entry_price=97000, usd_amount=1,
             )
@@ -707,7 +727,7 @@ class TestContextWindowScaling(TestCase):
     def test_stats_aggregate_instead_of_full_read(self):
         """get_trade_stats returns aggregated data, not individual trades."""
         for i in range(200):
-            db._record_trade(
+            open_fixture(
                 trade_id=f"trade_{i:04d}", symbol="BTC/USDT", side="long",
                 portfolio_type="futures", entry_price=97000, usd_amount=1,
             )
@@ -727,7 +747,7 @@ class TestEvaluationDrivenValidation(TestCase):
     def setUp(self):
         if db.DB_PATH.exists():
             db.DB_PATH.unlink()
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
             strategy_type="swing",
@@ -798,12 +818,12 @@ class TestPredictionTrackRecord(TestCase):
         if db.DB_PATH.exists():
             db.DB_PATH.unlink()
         # Create trades with different strategies
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
             strategy_type="swing",
         )
-        db._record_trade(
+        open_fixture(
             trade_id="trade_002", symbol="ETH/USDT", side="long",
             portfolio_type="spot", entry_price=3000, usd_amount=500,
             strategy_type="scalp",
@@ -1012,7 +1032,7 @@ class TestFindExpiredPredictions(TestCase):
     def setUp(self):
         if db.DB_PATH.exists():
             db.DB_PATH.unlink()
-        db._record_trade(
+        open_fixture(
             trade_id="trade_001", symbol="BTC/USDT", side="long",
             portfolio_type="futures", entry_price=97000, usd_amount=1000,
         )
@@ -1129,7 +1149,7 @@ class TestUpdateTrade(TestCase):
     def setUp(self):
         if db.DB_PATH.exists():
             db.DB_PATH.unlink()
-        db._record_trade(
+        open_fixture(
             trade_id="mod_001",
             symbol="BTC/USDT",
             side="long",
@@ -1193,13 +1213,13 @@ class TestUpdateTrade(TestCase):
         self.assertEqual(mods["modifications"][1]["new_value"], 95000)
 
     def test_modification_history_all_trades(self):
-        db._record_trade(
+        open_fixture(
             trade_id="mod_002", symbol="ETH/USDT", side="long",
             portfolio_type="spot", entry_price=3200, usd_amount=500,
-            stop_loss=3000, take_profit=3600,
+            stop_loss=2880, take_profit=4300,
         )
         db._update_trade("mod_001", stop_loss=95000, notes="BTC SL")
-        db._update_trade("mod_002", take_profit=3800, notes="ETH TP")
+        db._update_trade("mod_002", take_profit=4400, notes="ETH TP")
         mods = db._get_trade_modifications()
         self.assertEqual(len(mods["modifications"]), 2)
 

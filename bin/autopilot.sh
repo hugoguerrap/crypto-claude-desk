@@ -75,16 +75,7 @@ ARGS="${2:-}"
 
 case "$WORKFLOW" in
   monitor)
-    PROMPT="Run the autonomous monitoring loop for my crypto portfolio. Follow these steps:
-1. Call get_portfolio_state() from crypto-learning-db to check open trades.
-2. If there are open trades, delegate to market-monitor agent to get current prices for each symbol using crypto-exchange MCP.
-3. Compare prices against each trade's stop_loss and take_profit. For longs: SL hit if price <= stop_loss, TP hit if price >= take_profit. For shorts: opposite.
-4. If any SL or TP was hit, delegate to portfolio-manager agent to close those trades using close_trade() from crypto-learning-db.
-5. For profitable trades NOT closed, delegate to risk-specialist agent to evaluate trailing stop adjustment using update_trade().
-6. For any trades closed, delegate to learning-agent to run post-mortem: query_predictions for the trade, validate each prediction with NL evaluation, upsert_pattern if a setup is identified.
-7. Delegate to learning-agent to call find_expired_predictions() with current prices and validate any expired predictions.
-8. If today is near month end, delegate to learning-agent to call generate_summary(summary_type='monthly').
-9. Write a brief monitor report summarizing what happened."
+    PROMPT="Read skills/monitor/SKILL.md and execute the full V2 workflow. Call replay_monitor() until more=false. It settles paper SL/TP and funding. Report errors. Never settle twice or promote shadow fills. Evaluate expired predictions and summarize outcomes."
     ;;
 
   quick)
@@ -100,17 +91,7 @@ case "$WORKFLOW" in
       echo "Usage: $0 analyze \"BTC\"" >&2
       exit 1
     fi
-    PROMPT="Run a full 5-agent analysis for ${ARGS}. Follow the /analyze workflow:
-Phase 1 - Spawn 3 agents IN PARALLEL using the Task tool:
-  1. market-monitor: gather prices, volume, funding, fear/greed for ${ARGS}. Write to data/reports/$(date +%Y-%m-%d)-${ARGS}/market-data.md
-  2. technical-analyst: RSI, MACD, Bollinger, patterns, signals for ${ARGS}. Write to data/reports/$(date +%Y-%m-%d)-${ARGS}/technical-analysis.md
-  3. news-sentiment: latest news and social sentiment for ${ARGS}. Write to data/reports/$(date +%Y-%m-%d)-${ARGS}/news-sentiment.md
-Wait for all 3 to finish. Verify files exist on disk.
-Phase 2 - Spawn risk-specialist: read Phase 1 files, calculate VaR, volatility, microstructure risk. Write to data/reports/$(date +%Y-%m-%d)-${ARGS}/risk-assessment.md
-Wait for it to finish.
-Phase 3 - Spawn portfolio-manager: read ALL report files, check prediction track record via get_prediction_track_record(), check portfolio state, make EXECUTE/WAIT/REJECT decision. Write to data/reports/$(date +%Y-%m-%d)-${ARGS}/decision.md
-If EXECUTE, delegate to learning-agent to record predictions.
-Create consolidated full-report.md and present the decision."
+    PROMPT="Read skills/analyze/SKILL.md and execute the complete V2 workflow for ${ARGS}. Use a unique run_id per symbol, screen_market for both books, three phases, then record_trade with tick_size for EXECUTE or record_decision for each WAIT and REJECT. Verify writes. Save reports and track predictions for each returned trade ID."
     ;;
 
   portfolio)

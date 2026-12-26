@@ -158,7 +158,7 @@ export function PriceChart({
     let cleanupResize: (() => void) | undefined;
 
     (async () => {
-      const { createChart, CandlestickSeries, HistogramSeries, LineStyle, CrosshairMode } =
+      const { ColorType, createChart, CandlestickSeries, HistogramSeries, LineStyle, CrosshairMode } =
         await import("lightweight-charts");
       if (disposed) return;
 
@@ -166,7 +166,7 @@ export function PriceChart({
         width: host.clientWidth,
         height: host.clientHeight,
         layout: {
-          background: { color: "transparent" } as unknown as { type: string; color: string },
+          background: { type: ColorType.Solid, color: "transparent" },
           textColor: "#a3a3a3",
           fontFamily: '"Geist", system-ui, -apple-system, BlinkMacSystemFont, sans-serif',
           fontSize: 11,
@@ -192,7 +192,10 @@ export function PriceChart({
       });
       chartRef = chart;
 
+      const lastPrice = candles[candles.length - 1].close;
+      const precision = lastPrice > 0 ? Math.min(16, Math.max(2, 5 - Math.floor(Math.log10(lastPrice)))) : 2;
       const candleSeries = chart.addSeries(CandlestickSeries, {
+        priceFormat: { type: "price", precision, minMove: 10 ** -precision },
         upColor: "#10b981",
         downColor: "#f43f5e",
         wickUpColor: "#10b981",
@@ -547,12 +550,12 @@ export function PriceChart({
                     })}
                   </span>
                   <span>
-                    O <span className="text-foreground">{hover.open.toFixed(2)}</span>{" "}
-                    H <span className="text-foreground">{hover.high.toFixed(2)}</span>{" "}
-                    L <span className="text-foreground">{hover.low.toFixed(2)}</span>{" "}
+                    O <span className="text-foreground">{money(hover.open)}</span>{" "}
+                    H <span className="text-foreground">{money(hover.high)}</span>{" "}
+                    L <span className="text-foreground">{money(hover.low)}</span>{" "}
                     C{" "}
                     <span className={hover.close >= hover.open ? "text-emerald-500" : "text-rose-500"}>
-                      {hover.close.toFixed(2)}
+                      {money(hover.close)}
                     </span>{" "}
                     V <span className="text-foreground/70">{Math.round(hover.volume).toLocaleString()}</span>
                   </span>

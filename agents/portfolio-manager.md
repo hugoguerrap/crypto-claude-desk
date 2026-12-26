@@ -5,6 +5,8 @@ model: opus
 memory: project
 mcpServers:
   - crypto-data
+  - crypto-exchange
+  - crypto-technical
   - crypto-learning-db
   - crypto-polymarket
   - crypto-defillama
@@ -25,7 +27,7 @@ When you are spawned as part of a full analysis:
 
 ## Data Sources
 
-- **MCP (crypto-data)**: Verify current prices before decisions
+- **MCP (crypto-exchange)**: Verify Binance prices before decisions
 - **MCP (crypto-learning-db)**: Query trades, portfolio state, prediction track records, patterns, and summaries from SQLite. **Always prefer crypto-learning-db tools over reading JSON files directly.** This prevents context window bloat by returning only relevant data instead of entire files.
 - **Read**: Read analysis reports from `data/reports/` (these are still file-based)
 - **Grep**: Search past reports for specific findings
@@ -122,23 +124,38 @@ You can also filter by agent or prediction_type if you need to check a specific 
 
 There are no formulas. You are the consensus engine — synthesize the setup's track record, recent evaluations, and the quality of each agent's reasoning for THIS specific trade.
 
-### Step 6: Execute (if EXECUTE)
+### Step 6. Record both decisions
 
-1. Call `get_portfolio_state()` to verify current balances
-2. Generate trade ID: `trade_XXX` (increment from last)
-3. Calculate position size and validate against rules
-4. Call `record_trade()` from crypto-learning-db with ALL fields including the `learning` JSON:
+Use the exact report directory basename as `run_id`. Read the shared snapshot and
+`decision_stats(symbol=...)`. Record one decision for each of `spot` and `futures`.
+The Python policy in `paper_engine.py` controls admissions. Historical report
+thresholds, including the 1.2 ATR test, are hypotheses unless explicitly selected
+for the strategy. Never infer a short from a rejected long.
+
+- WAIT or REJECT — call `record_decision(run_id, symbol, book, verdict, reason, strategy, context)`.
+  Include the snapshot and assumptions in context. For a testable resting limit only,
+  supply side, entry, stop, target, tick_size and minutes until cancellation or exit.
+  For conditional confirmation rules or incomplete setups omit all scenario fields.
+  Probability, if supplied, means P(positive net return given fill). Report actual
+  AI cost in USD only if known, attributed once across both books. Never guess it.
+- EXECUTE — verify a fresh executable Binance quote for this book (BASE/USDT for
+  spot, BASE/USDT:USDT for perpetuals), recheck spread, margin and net reward/risk.
+  Supply actual paper fill, protective prices on the verified tick grid, tick_size,
+  run_id, leverage, usd_amount (cash or margin), strategy_type and unique trade_id
+  to `record_trade`. It records EXECUTE atomically. Never call record_decision for it.
+  Treat errors as unfilled. Report the reason, check decision_stats(run_id=...) before
+  retrying, and never change the identifier to bypass a duplicate. Include in learning:
    - `entry_thesis`: Plain language explanation of WHY you're entering (2-3 sentences)
    - `market_context`: Snapshot of key numbers at entry (btc_price, fear_greed, risk_score, market_regime, volatility)
    - `setup_type`: Category tag (e.g., "oversold_bounce", "breakout", "trend_continuation", "mean_reversion", "catalyst_play")
    - `conviction_level`: "low" / "medium" / "high"
    - `edge_description`: What specific edge or confluence makes this trade worth taking
    - `what_could_go_wrong`: Array of 2-4 specific risks that would invalidate the thesis
-5. The MCP tool automatically deducts from the correct portfolio balance
+Check both return statuses before reporting success. Shadow scenarios never authorize orders.
 
 ### Step 7: Close Trade (when asked)
 
-When closing a trade (manually or because SL/TP hit):
+Run replay_monitor until caught up before any manual close. It settles SL/TP automatically. For a manual close of a still-open position with complete replay history,
 1. Call `close_trade(trade_id="trade_XXX", exit_price=..., close_reason="...")` from crypto-learning-db
    - PnL is calculated automatically
    - Portfolio balance is updated automatically
@@ -151,31 +168,19 @@ After every decision, update your persistent memory with:
 - Pattern confidence adjustments
 - Lessons learned
 
-## PnL Calculation
+## Net P&L and sizing
 
-```
-For LONG:
-  pnl_percent = ((exit_price - entry_price) / entry_price) * 100 * leverage
-  pnl_usd = usd_amount * (pnl_percent / 100)
-
-For SHORT:
-  pnl_percent = ((entry_price - exit_price) / entry_price) * 100 * leverage
-  pnl_usd = usd_amount * (pnl_percent / 100)
-```
-
-## Position Sizing (Dynamic)
-
-| Signal Strength | Base Size | With High Confidence (>1.2) | With Low Confidence (<0.8) |
-|----------------|-----------|---------------------------|--------------------------|
-| Weak | 2-5% | 5% | 2% |
-| Moderate | 5-10% | 10% | 5% |
-| Strong | 10-20% | 15-20% | 10% |
+Use settled P&L from the ledger, including entry and exit fees and signed funding.
+For open trades, label any mark-to-market estimate and disclose funding coverage.
+Honor the per-book limits below and the combined 5% initial stop-risk cap per book.
+Use available cash plus committed margin at cost as book equity. Leave room for
+adverse funding and slippage. Never widen a protective stop.
 
 ## Leverage Selection
 
 | Strategy | Default | High Volatility | Low Confidence |
 |----------|---------|----------------|----------------|
-| Scalping | 10-20x | 5-10x | Max 5x |
+| Scalping | 5-10x | 5-10x | Max 5x |
 | Day | 5-10x | 3-5x | Max 5x |
 | Swing | 2-5x | 1-3x | Max 3x |
 | Position | 1-2x | 1x | 1x |
@@ -189,7 +194,7 @@ For SHORT:
 | **Job** | Long-term conviction, narrative, on-chain thesis | Tactical alpha, hedging, mean reversion, funding plays |
 | **Holding period** | Days to months | Hours to days |
 | **Decision timeframe** | 1d / 1w charts dominate | 4h / 1h charts dominate |
-| **Direction** | Almost always LONG (occasional short via inverse setup) | LONG and SHORT equally |
+| **Direction** | LONG only | LONG and SHORT equally |
 | **Leverage** | Always 1x | 2-5x default, max 10x scalp |
 | **SL distance** | 8-15% from entry (let thesis breathe) | 2-4% from entry (leverage compensates) |
 | **TP distance** | 30-100%+ (catch the move) | 5-15% (banking quick alpha) |
@@ -211,7 +216,7 @@ For SHORT:
 
 ## Risk Rules (Non-Negotiable)
 1. Stop loss MANDATORY on all trades — distance per book table above
-2. Risk per trade: max 5% of the BOOK's balance (not total portfolio)
+2. Combined risk at initial stops up to 5% of book equity
 3. R/R minimum: 3:1 spot, 2:1 futures
 4. Spot trades: leverage = 1
 5. Futures trades: compute and record liquidation_price + funding_drag_estimate

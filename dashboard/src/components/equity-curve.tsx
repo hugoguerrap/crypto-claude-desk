@@ -158,7 +158,7 @@ export function EquityCurve({
                     labelFormatter={(v) =>
                       v === "start" ? "Initial" : new Date(v as string).toLocaleString()
                     }
-                    formatter={(value: number) => [`$${value.toFixed(2)}`, "Equity"]}
+                    formatter={(value) => [`$${Number(value).toFixed(2)}`, "Equity"]}
                   />
                   <Area
                     type="monotone"
@@ -224,9 +224,9 @@ export function EquityCurve({
                     labelFormatter={(v) =>
                       v === "start" ? "Initial" : new Date(v as string).toLocaleString()
                     }
-                    formatter={(value: number, name: string) => [
-                      `$${value.toFixed(2)}`,
-                      name.charAt(0).toUpperCase() + name.slice(1),
+                    formatter={(value, name) => [
+                      `$${Number(value).toFixed(2)}`,
+                      String(name).charAt(0).toUpperCase() + String(name).slice(1),
                     ]}
                   />
                   <Legend

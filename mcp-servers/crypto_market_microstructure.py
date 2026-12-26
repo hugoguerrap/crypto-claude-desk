@@ -175,11 +175,11 @@ def analyze_orderbook_depth(
             "exchange": exchange,
             "symbol": formatted_symbol,
             "timestamp": datetime.now().isoformat(),
-            "mid_price": round(mid_price, 2),
+            "mid_price": mid_price,
             "best_bid": best_bid,
             "best_ask": best_ask,
             "spread": {
-                "absolute": round(spread_absolute, 2),
+                "absolute": spread_absolute,
                 "percentage": round(spread_percentage, 4)
             },
             "liquidity": {
@@ -415,9 +415,9 @@ def calculate_spread_metrics(
             "success": True,
             "exchange": exchange,
             "symbol": formatted_symbol,
-            "mid_price": round(mid_price, 2),
+            "mid_price": mid_price,
             "spread": {
-                "absolute": round(spread_absolute, 2),
+                "absolute": spread_absolute,
                 "percentage": round(spread_percentage, 6),
                 "basis_points": round(spread_bps, 4)
             },
@@ -425,8 +425,8 @@ def calculate_spread_metrics(
                 "order_size_usd": order_size_usd,
                 "buy_slippage_percentage": round(buy_slippage, 4) if buy_slippage is not None else None,
                 "sell_slippage_percentage": round(sell_slippage, 4) if sell_slippage is not None else None,
-                "buy_avg_price": round(buy_avg_price, 2) if buy_avg_price is not None else None,
-                "sell_avg_price": round(sell_avg_price, 2) if sell_avg_price is not None else None
+                "buy_avg_price": buy_avg_price if buy_avg_price is not None else None,
+                "sell_avg_price": sell_avg_price if sell_avg_price is not None else None
             },
             "total_trading_cost_percentage": round(total_cost_percentage, 4),
             "liquidity_quality": liquidity_quality,
@@ -846,19 +846,19 @@ def calculate_market_impact(
             "exchange": exchange,
             "symbol": formatted_symbol,
             "order_size_usd": order_size_usd,
-            "mid_price": round(mid_price, 2),
+            "mid_price": mid_price,
             "buy_order_impact": {
-                "average_execution_price": round(avg_execution_price, 2) if avg_execution_price is not None else None,
+                "average_execution_price": avg_execution_price if avg_execution_price is not None else None,
                 "price_impact_percentage": round(price_impact_buy, 4) if price_impact_buy is not None else None,
-                "price_movement_usd": round(price_movement_buy, 2) if price_movement_buy is not None else None,
+                "price_movement_usd": price_movement_buy if price_movement_buy is not None else None,
                 "price_movement_percentage": round(price_movement_buy_pct, 4) if price_movement_buy_pct is not None else None,
                 "levels_consumed": levels_consumed,
                 "insufficient_liquidity": insufficient_liquidity_buy
             },
             "sell_order_impact": {
-                "average_execution_price": round(avg_execution_price_sell, 2) if avg_execution_price_sell is not None else None,
+                "average_execution_price": avg_execution_price_sell if avg_execution_price_sell is not None else None,
                 "price_impact_percentage": round(price_impact_sell, 4) if price_impact_sell is not None else None,
-                "price_movement_usd": round(price_movement_sell, 2) if price_movement_sell is not None else None,
+                "price_movement_usd": price_movement_sell if price_movement_sell is not None else None,
                 "price_movement_percentage": round(price_movement_sell_pct, 4) if price_movement_sell_pct is not None else None,
                 "levels_consumed": levels_consumed_sell,
                 "insufficient_liquidity": insufficient_liquidity_sell

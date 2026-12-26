@@ -2,7 +2,7 @@ export function money(n: number, currency = "USD"): string {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
-    maximumFractionDigits: 2,
+    maximumFractionDigits: n && Math.abs(n) < 1 ? Math.min(16, 5 - Math.floor(Math.log10(Math.abs(n)))) : 2,
   }).format(n);
 }
 

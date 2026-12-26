@@ -607,21 +607,21 @@ def _calculate_liquidation_levels(
             # Maintenance margin brings liquidation closer to the entry price.
             # LONG liquidation: price * (1 - 1/leverage + maintenance margin)
             long_liq = current_price * (1 - (1/lev) + MAINTENANCE_MARGIN_RATE)
-            liquidation_levels["longs"][f"{lev}x"] = round(long_liq, 2)
+            liquidation_levels["longs"][f"{lev}x"] = float(f"{long_liq:.15g}")
 
             # SHORT liquidation: price * (1 + 1/leverage - maintenance margin)
             short_liq = current_price * (1 + (1/lev) - MAINTENANCE_MARGIN_RATE)
-            liquidation_levels["shorts"][f"{lev}x"] = round(short_liq, 2)
+            liquidation_levels["shorts"][f"{lev}x"] = float(f"{short_liq:.15g}")
 
         # Critical zones (where most liquidity accumulates)
         critical_zones = {
             "long_liquidations": {
-                "10x_zone": f"${round(liquidation_levels['longs']['10x'], 0)} (10x leverage)",
-                "20x_zone": f"${round(liquidation_levels['longs']['20x'], 0)} (20x leverage)"
+                "10x_zone": f"${liquidation_levels['longs']['10x']:.10g} (10x leverage)",
+                "20x_zone": f"${liquidation_levels['longs']['20x']:.10g} (20x leverage)"
             },
             "short_liquidations": {
-                "10x_zone": f"${round(liquidation_levels['shorts']['10x'], 0)} (10x leverage)",
-                "20x_zone": f"${round(liquidation_levels['shorts']['20x'], 0)} (20x leverage)"
+                "10x_zone": f"${liquidation_levels['shorts']['10x']:.10g} (10x leverage)",
+                "20x_zone": f"${liquidation_levels['shorts']['20x']:.10g} (20x leverage)"
             }
         }
 

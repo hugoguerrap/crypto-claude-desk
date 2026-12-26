@@ -13,7 +13,15 @@ Run a comprehensive analysis of $ARGUMENTS using 5 specialized agents in 3 seque
 ## Workflow
 
 ### Phase 0: Setup
-1. Create directory: `data/reports/YYYY-MM-DD-{symbol}/` (use today's date)
+Process each symbol separately. Generate a unique report slug
+`YYYY-MM-DD-{symbol}-run{UTC_HHMMSS}-{unique_suffix}` using alphanumeric components.
+Use it as {run_id} throughout and never reuse an existing directory.
+Create `data/reports/{run_id}/`. Have market-monitor call screen_market once per
+book before the main analysis and save the shared snapshot as snapshot.json here.
+Pass that snapshot to every agent. Use only closed candles for confirmations.
+A failed screen blocks execution on that book until data is verified.
+An ATR screen failure only excludes the strategy that requires that ATR multiple.
+
 
 ### Phase 1: Data Gathering (3 agents in parallel)
 Spawn ALL 3 agents simultaneously using the Task tool. Do NOT wait for one before spawning the next — launch all 3 in a single response.
@@ -25,7 +33,7 @@ Spawn ALL 3 agents simultaneously using the Task tool. Do NOT wait for one befor
    Use crypto-data MCP (get_fear_greed_index, get_dominance_stats, get_global_market_stats) for market metadata.
    Use crypto-futures MCP (get_funding_rate, get_open_interest, get_long_short_ratio) for derivatives data.
    Use WebSearch for whale alerts and breaking news.
-   Write your complete report to data/reports/YYYY-MM-DD-{symbol}/market-data.md.
+   Write your complete report to data/reports/{run_id}/market-data.md.
    Do NOT use the Edit tool."
 
 2. **technical-analyst** — Task with `subagent_type: general-purpose`, `model: sonnet`:
@@ -35,7 +43,7 @@ Spawn ALL 3 agents simultaneously using the Task tool. Do NOT wait for one befor
    Use crypto-technical MCP (calculate_rsi, calculate_macd, calculate_bollinger_bands, detect_chart_patterns, calculate_moving_averages, get_support_resistance, generate_trading_signals).
    Use crypto-advanced-indicators MCP (calculate_ichimoku, calculate_vwap, calculate_adx, calculate_obv, detect_divergences).
    Use crypto-exchange MCP (fetch_ohlcv_data) for price data.
-   Write your complete report to data/reports/YYYY-MM-DD-{symbol}/technical-analysis.md.
+   Write your complete report to data/reports/{run_id}/technical-analysis.md.
    Do NOT use the Edit tool."
 
 3. **news-sentiment** — Task with `subagent_type: general-purpose`, `model: sonnet`:
@@ -45,7 +53,7 @@ Spawn ALL 3 agents simultaneously using the Task tool. Do NOT wait for one befor
    Use WebSearch extensively: search for '{SYMBOL} crypto news today', '{SYMBOL} twitter sentiment', '{SYMBOL} reddit discussion', regulatory news.
    Use WebFetch to read full articles when headlines are significant.
    Cover: breaking news, regulatory updates, social media mood, FUD/FOMO detection, contrarian signals.
-   Write your complete report to data/reports/YYYY-MM-DD-{symbol}/news-sentiment.md.
+   Write your complete report to data/reports/{run_id}/news-sentiment.md.
    Do NOT use the Edit tool."
 
 ### Phase 1 Verification
@@ -57,16 +65,16 @@ Only spawn AFTER Phase 1 files are confirmed on disk.
 4. **risk-specialist** — Task with `subagent_type: general-purpose`, `model: sonnet`:
    "You are the risk-specialist agent. Read agents/risk-specialist.md for your full analysis framework.
    FIRST read these Phase 1 reports — they are ALREADY written on disk:
-   - data/reports/YYYY-MM-DD-{symbol}/market-data.md
-   - data/reports/YYYY-MM-DD-{symbol}/technical-analysis.md
-   - data/reports/YYYY-MM-DD-{symbol}/news-sentiment.md (if it exists)
+   - data/reports/{run_id}/market-data.md
+   - data/reports/{run_id}/technical-analysis.md
+   - data/reports/{run_id}/news-sentiment.md (if it exists)
    Read them before doing anything else.
    Call get_prediction_track_record(agent='risk-specialist', symbol='{SYMBOL}/USDT') from crypto-learning-db to check your past accuracy.
    Use crypto-technical MCP (calculate_volatility, get_correlation_analysis).
    Use crypto-market-microstructure MCP (analyze_orderbook_depth, detect_orderbook_imbalance, calculate_spread_metrics, analyze_order_flow, detect_spoofing_patterns, calculate_market_impact).
    Use crypto-exchange MCP (get_cross_exchange_liquidity).
    Use crypto-data MCP (get_fear_greed_index, get_crypto_prices).
-   Write your complete report to data/reports/YYYY-MM-DD-{symbol}/risk-assessment.md.
+   Write your complete report to data/reports/{run_id}/risk-assessment.md.
    Do NOT use the Edit tool."
 
 ### Phase 2 Verification
@@ -77,13 +85,13 @@ Only spawn AFTER risk-assessment.md is confirmed on disk.
 
 5. **portfolio-manager** — Task with `subagent_type: general-purpose`, `model: opus`:
    "You are the portfolio-manager agent. Read agents/portfolio-manager.md for your full decision framework.
-   FIRST read ALL files in data/reports/YYYY-MM-DD-{symbol}/ — these are ALREADY written by previous agents. Read market-data.md, technical-analysis.md, news-sentiment.md (if exists), and risk-assessment.md.
+   FIRST read ALL files in data/reports/{run_id}/ — these are ALREADY written by previous agents. Read market-data.md, technical-analysis.md, news-sentiment.md (if exists), and risk-assessment.md.
    Call get_prediction_track_record(symbol='{SYMBOL}/USDT') from crypto-learning-db to check how this type of setup has performed historically — read the recent evaluations for context.
    Call get_portfolio_state() from crypto-learning-db to check balances and open positions.
    Verify current price with get_exchange_prices(symbol='{SYMBOL}/USDT') from crypto-exchange MCP.
    Synthesize all agent findings. Make final EXECUTE/WAIT/REJECT decision with position sizing, entry/SL/TP, and R/R ratio.
-   If EXECUTE, call record_trade() from crypto-learning-db with all required fields including the learning JSON.
-   Write decision to data/reports/YYYY-MM-DD-{symbol}/decision.md.
+   Follow Step 6 of agents/portfolio-manager.md. Persist both books using run_id={run_id}. EXECUTE requires record_trade with tick_size, WAIT/REJECT require record_decision. Return exact trade IDs for successful fills only. Include a VERDICT line with the overall decision (EXECUTE before WAIT before REJECT) and the separate book decisions.
+   Write decision to data/reports/{run_id}/decision.md.
    Do NOT use the Edit tool."
 
 ### Phase 4: Record Predictions (if EXECUTE)
@@ -91,16 +99,15 @@ If the portfolio-manager's decision was EXECUTE and a trade was opened:
 
 Delegate using Task with `subagent_type: general-purpose`, `model: opus`:
 "You are the learning-agent. Read agents/learning-agent.md for your analysis framework.
-Record predictions for the latest trade just opened.
-Call query_trades(status='open', limit=1) from crypto-learning-db to get the trade.
+For each returned trade ID call query_trades(trade_id=...) and only record predictions for that ID.
 Read its key_assumptions and learning fields.
 Extract each testable prediction (price direction, support/resistance holds, funding expectations, risk scenarios).
-Call record_prediction() from crypto-learning-db for each prediction.
+Call record_prediction() from crypto-learning-db for each prediction. Use a probability from 0 to 1 as confidence and include its precise deadline and success criterion.
 Do NOT use the Edit tool."
 
 ### Phase 5: Synthesize & Present
-1. Read all output files from `data/reports/YYYY-MM-DD-{symbol}/`
-2. Create consolidated report at `data/reports/YYYY-MM-DD-{symbol}/full-report.md`
+1. Read all output files from `data/reports/{run_id}/`
+2. Create consolidated report at `data/reports/{run_id}/full-report.md`
 3. Present the portfolio-manager's EXECUTE/WAIT/REJECT decision prominently
 4. If predictions were recorded, mention how many predictions are being tracked
 

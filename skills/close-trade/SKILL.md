@@ -14,7 +14,7 @@ Close trade $ARGUMENTS and run a post-mortem analysis.
 Delegate using the Task tool with `subagent_type: general-purpose` and `model: opus`:
 
 "You are the portfolio-manager agent. Read agents/portfolio-manager.md for your decision framework.
-Close trade $ARGUMENTS. If a price is specified after 'at', use that as exit price. Otherwise, get the current market price using get_exchange_prices() from crypto-exchange MCP.
+Call replay_monitor until more=false. Only manually close $ARGUMENTS if still open and replay succeeded for that trade. If a price is specified after 'at', use that as exit price. Otherwise, get a fresh Binance executable quote for spot BASE/USDT or futures BASE/USDT:USDT using get_exchange_prices() from crypto-exchange MCP.
 Call close_trade(trade_id='...', exit_price=..., close_reason='...') from crypto-learning-db MCP. PnL, portfolio balance, and stats are updated automatically.
 Do NOT use the Edit tool."
 
@@ -23,7 +23,7 @@ After the trade is closed, delegate using the Task tool with `subagent_type: gen
 
 "You are the learning-agent. Read agents/learning-agent.md for your analysis framework.
 Run a post-mortem analysis on the recently closed trade $ARGUMENTS.
-Call query_trades(status='closed', limit=1) from crypto-learning-db to get the trade data.
+Call query_trades(trade_id=the exact requested trade ID) from crypto-learning-db to get the trade data.
 Read any related reports from data/reports/.
 Analyze what worked, what didn't, and provide specific recommendations for improvement.
 Do NOT use the Edit tool."

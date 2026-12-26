@@ -13,11 +13,11 @@ export const revalidate = 0;
 const MCP_SERVERS = [
   { name: "crypto-data", tools: 11, description: "Market metadata (CoinGecko)" },
   { name: "crypto-exchange", tools: 15, description: "CCXT multi-exchange data" },
-  { name: "crypto-technical", tools: 14, description: "Indicators + signals" },
+  { name: "crypto-technical", tools: 15, description: "Indicators + signals" },
   { name: "crypto-futures", tools: 10, description: "Funding, OI, long/short ratios" },
   { name: "crypto-advanced-indicators", tools: 8, description: "OBV, MFI, ADX, Ichimoku" },
   { name: "crypto-market-microstructure", tools: 6, description: "Orderbook + spoofing" },
-  { name: "crypto-learning-db", tools: 18, description: "SQLite cognitive memory" },
+  { name: "crypto-learning-db", tools: 21, description: "SQLite cognitive memory" },
   { name: "crypto-polymarket", tools: 6, description: "Prediction market probabilities" },
   { name: "crypto-defillama", tools: 7, description: "TVL, stablecoins, DEX volume" },
 ];
@@ -33,7 +33,7 @@ const AGENTS = [
 ];
 
 export default async function SettingsPage() {
-  const dbPath = path.resolve(process.cwd(), "..", "data", "db", "learning.db");
+  const dbPath = path.resolve(process.env.CRYPTO_DB_DIR || path.join(process.cwd(), "..", "data", "db"), "learning.db");
   const dbExists = fs.existsSync(dbPath);
   const dbStat = dbExists ? fs.statSync(dbPath) : null;
   const portfolio = getPortfolioState();

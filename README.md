@@ -1,6 +1,6 @@
 # Crypto Trading Desk
 
-> *I used to spend weeks building multi-agent systems with LangGraph, CrewAI, and AutoGen. Hundreds of lines of Python orchestration code, custom state machines, fragile message passing between agents. Then I realized Claude Code already has everything — subagents, MCP servers, persistent memory, model routing. I just needed to describe my agents in markdown and give them tools. This plugin is the result: 7 coordinated AI agents, 83 real-time tools, zero lines of orchestration code. It even learns from its own trades and can extend itself.*
+> *I used to spend weeks building multi-agent systems with LangGraph, CrewAI, and AutoGen. Hundreds of lines of Python orchestration code, custom state machines, fragile message passing between agents. Then I realized Claude Code already has everything — subagents, MCP servers, persistent memory, model routing. I just needed to describe my agents in markdown and give them tools. This plugin is the result: 7 coordinated AI agents, 95 real-time tools, zero lines of orchestration code. It even learns from its own trades and can extend itself.*
 >
 > — [Hugo Guerra](https://github.com/hugoguerrap)
 
@@ -33,8 +33,8 @@ claude
 
 ```bash
 # 1. Clone the repo
-git clone https://github.com/hugoguerrap/crypto-trading-desk.git
-cd crypto-trading-desk
+git clone https://github.com/hugoguerrap/crypto-claude-desk.git
+cd crypto-claude-desk
 
 # 2. Start Claude Code with the plugin directory
 claude --plugin-dir .
@@ -247,6 +247,7 @@ The `monitor` workflow closes the autonomous loop: it checks open trades against
 | **Claude Code** | [Install guide](https://docs.anthropic.com/en/docs/claude-code) — you need a Claude Pro/Max/Team plan |
 | **Python 3.11+** | Most systems have it. `uv` downloads it automatically if missing |
 | **uv** | `/setup` installs it automatically. Or install manually: `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+
 ### Recommended settings
 
 Add to `~/.claude/settings.json` for the smoothest experience:
@@ -262,6 +263,8 @@ Add to `~/.claude/settings.json` for the smoothest experience:
       "mcp__crypto-advanced-indicators",
       "mcp__crypto-market-microstructure",
       "mcp__crypto-learning-db",
+      "mcp__crypto-polymarket",
+      "mcp__crypto-defillama",
       "WebSearch",
       "WebFetch",
       "Write"
